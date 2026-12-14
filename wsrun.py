@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""
+wsrun - Ejecuta en esta PC los comandos que llegan por jsonwss desde wsrungui.
+
+Se conecta como cliente a jsonwss (por defecto ws://127.0.0.1:8765/wsrun),
+espera órdenes de la app wsrungui de Runik, las ejecuta con bash en esta PC y
+manda la salida de vuelta a la misma sala, donde la lee wsrungui.
+
+Solo usa la biblioteca estándar de Python (3.10 o superior). No hace falta pip.
+
+Uso:
+    python3 wsrun.py                         # ws://127.0.0.1:8765/wsrun
+    python3 wsrun.py --servidor ws://192.168.1.12:8765 --sala wsrun
+    python3 wsrun.py --mostrar-clave         # muestra la clave para cargar en wsrungui
+    python3 wsrun.py --clave-nueva miclave   # cambia la clave
+
+Seguridad: jsonwss reenvía todo a todos los de la sala, así que la clave NUNCA
+viaja. wsrungui firma cada orden con md5(clave|nonce|id|comando); wsrun
+comprueba la firma y no acepta dos veces el mismo id (no se puede repetir una
+orden copiada). El nonce cambia cada vez que wsrun arranca.
+
+Mensajes (wsrungui -> wsrun, llevan la clave "wsrungui"):
+    {"wsrungui": "hola"}                                    pide el estado
+    {"wsrungui": "ejecutar", "id": "a1", "cmd": "ls -la", "firma": "..."}
+    {"wsrungui": "cancelar", "id": "a1", "firma": "..."}    firma de "cancelar"
+
+Mensajes (wsrun -> wsrungui, llevan la clave "wsrun"):
+    {"wsrun": "estado", "host", "usuario", "cwd", "nonce", "version", "corriendo": [ids]}
+    {"wsrun": "inicio", "id", "cmd", "cwd"}
+    {"wsrun": "salida", "id", "texto"}                     la salida va llegando por partes
+    {"wsrun": "fin", "id", "codigo", "cwd", "segundos", "truncado"}
+    {"wsrun": "error", "id", "detalle"}
+"""
+
+import argparse
+import asyncio
+import base64
+import codecs
+import getpass
+import hashlib
+import json
+import logging
+import os
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlparse
+
+VERSION = "1.0"
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
+TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
+ENVIAR_CADA = 0.15                  # segundos: junta la salida antes de mandarla
+SIN_NOTICIAS = 100                  # jsonwss hace ping cada 30 s: si no llega nada, reconecta
+
+DIR = os.path.dirname(os.path.abspath(__file__))
+ARCHIVO_CLAVE = os.path.join(DIR, "wsrun.clave")
+SCRIPT = os.path.join(DIR, "wsrun.sh")
+
+log = logging.getLogger("wsrun")
+
+
+# ---------------------------------------------------------------- clave
+def leer_clave():
+    try:
+        with open(ARCHIVO_CLAVE, encoding="utf-8") as f:
+            c = f.read().strip()
+        if c:
+            return c
+    except FileNotFoundError:
+        pass
+    # Primera vez: se crea una clave fácil de tipear (sin letras que se confundan).
+    letras = "abcdefghjkmnpqrstuvwxyz23456789"
+    c = "".join(secrets.choice(letras) for _ in range(8))
+    guardar_clave(c)
+    log.info("Se creó una clave nueva: %s  (cargala en wsrungui)", c)
+    return c
+
+
+def guardar_clave(c):
+    with open(ARCHIVO_CLAVE, "w", encoding="utf-8") as f:
+        f.write(c.strip() + "\n")
+    try:
+        os.chmod(ARCHIVO_CLAVE, 0o600)
+    except OSError:
+        pass
+
+
+def md5(texto):
+    return hashlib.md5(texto.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- WebSocket (cliente)
+class Cerrado(Exception):
+    pass
+
+
+class Conexion:
+    """Cliente WebSocket mínimo (RFC 6455) con asyncio, sin dependencias."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.lock = asyncio.Lock()
+        self.cerrada = False
+
+    @classmethod
+    async def abrir(cls, url, timeout=10):
+        u = urlparse(url)
+        if u.scheme != "ws":
+            raise ValueError("solo se admite ws:// (jsonwss en la red local)")
+        host = u.hostname or "127.0.0.1"
+        puerto = u.port or 80
+        ruta = u.path or "/"
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, puerto), timeout)
+        clave = base64.b64encode(os.urandom(16)).decode()
+        pedido = (f"GET {ruta} HTTP/1.1\r\n"
+                  f"Host: {host}:{puerto}\r\n"
+                  "Upgrade: websocket\r\n"
+                  "Connection: Upgrade\r\n"
+                  f"Sec-WebSocket-Key: {clave}\r\n"
+                  "Sec-WebSocket-Version: 13\r\n\r\n")
+        writer.write(pedido.encode())
+        await writer.drain()
+        resp = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        lineas = resp.decode("latin-1").split("\r\n")
+        if " 101 " not in lineas[0] + " ":
+            writer.close()
+            raise Cerrado("el servidor no aceptó WebSocket: " + lineas[0])
+        esperado = base64.b64encode(hashlib.sha1((clave + GUID).encode()).digest()).decode()
+        cab = {}
+        for l in lineas[1:]:
+            if ":" in l:
+                k, v = l.split(":", 1)
+                cab[k.strip().lower()] = v.strip()
+        if cab.get("sec-websocket-accept") != esperado:
+            writer.close()
+            raise Cerrado("respuesta de handshake inválida")
+        return cls(reader, writer)
+
+    async def _enviar_frame(self, opcode, datos=b""):
+        if self.cerrada:
+            raise Cerrado("conexión cerrada")
+        cab = bytearray([0x80 | opcode])
+        n = len(datos)
+        if n < 126:
+            cab.append(0x80 | n)
+        elif n < 65536:
+            cab.append(0x80 | 126)
+            cab += struct.pack("!H", n)
+        else:
+            cab.append(0x80 | 127)
+            cab += struct.pack("!Q", n)
+        mascara = os.urandom(4)
+        cuerpo = bytearray(datos)
+        for i in range(n):
+            cuerpo[i] ^= mascara[i & 3]
+        async with self.lock:
+            try:
+                self.writer.write(bytes(cab) + mascara + bytes(cuerpo))
+                await self.writer.drain()
+            except (ConnectionError, OSError) as e:
+                self.cerrada = True
+                raise Cerrado(str(e))
+
+    async def enviar_json(self, obj):
+        texto = json.dumps(obj, ensure_ascii=False)
+        await self._enviar_frame(0x1, texto.encode("utf-8"))
+
+    async def _leer_frame(self):
+        b1, b2 = await self.reader.readexactly(2)
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        n = b2 & 0x7F
+        if n == 126:
+            (n,) = struct.unpack("!H", await self.reader.readexactly(2))
+        elif n == 127:
+            (n,) = struct.unpack("!Q", await self.reader.readexactly(8))
+        if n > MAX_MENSAJE * 2:
+            raise Cerrado("mensaje demasiado grande")
+        mascara = await self.reader.readexactly(4) if b2 & 0x80 else None
+        datos = bytearray(await self.reader.readexactly(n))
+        if mascara:
+            for i in range(n):
+                datos[i] ^= mascara[i & 3]
+        return fin, opcode, bytes(datos)
+
+    async def recibir(self):
+        """Próximo mensaje de texto (str). Contesta pings solo."""
+        partes, tipo = [], None
+        while True:
+            fin, opcode, datos = await self._leer_frame()
+            if opcode == 0x8:
+                self.cerrada = True
+                raise Cerrado("el servidor cerró la conexión")
+            if opcode == 0x9:
+                await self._enviar_frame(0xA, datos)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                tipo, partes = opcode, [datos]
+            elif opcode == 0x0 and tipo is not None:
+                partes.append(datos)
+            else:
+                raise Cerrado("frame inesperado")
+            if fin:
+                if tipo != 0x1:
+                    partes, tipo = [], None
+                    continue
+                return b"".join(partes).decode("utf-8", "replace")
+
+    def cerrar(self):
+        self.cerrada = True
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- Ejecutor
+# El comando corre con bash en la carpeta actual; al terminar (aunque haga exit)
+# bash anota su carpeta final, así "cd /tmp" queda para el comando siguiente.
+SCRIPT_BASH = ('trap \'pwd > "$WSRUN_PWD"\' EXIT\n'
+               'cd -- "$WSRUN_CWD" 2>/dev/null || cd ~\n'
+               'eval "$WSRUN_CMD"\n')
+
+
+class WsRun:
+    def __init__(self, args):
+        self.args = args
+        self.clave = leer_clave()
+        self.nonce = secrets.token_hex(8)
+        self.cwd = os.path.expanduser("~")
+        self.ids_usados = set()
+        self.procesos = {}          # id -> proceso
+        self.ws = None
+        self.host = socket.gethostname()
+        try:
+            self.usuario = getpass.getuser()
+        except Exception:
+            self.usuario = "?"
+
+    def url(self):
+        s = self.args.servidor.rstrip("/")
+        if not s.startswith("ws://"):
+            s = "ws://" + s
+        return s + "/" + self.args.sala
+
+    async def mandar(self, obj):
+        ws = self.ws
+        if ws is None or ws.cerrada:
+            return
+        try:
+            await ws.enviar_json(obj)
+        except Cerrado:
+            pass
+
+    async def mandar_estado(self):
+        await self.mandar({"wsrun": "estado", "host": self.host, "usuario": self.usuario,
+                           "cwd": self.cwd, "nonce": self.nonce, "version": VERSION,
+                           "corriendo": list(self.procesos.keys())})
+
+    # ---------- órdenes ----------
+    async def atender(self, msg):
+        try:
+            o = json.loads(msg)
+        except ValueError:
+            return
+        if not isinstance(o, dict):
+            return
+        if "jsonwss" in o:
+            # Cuando entra alguien a la sala (por ejemplo wsrungui), se presenta.
+            if o.get("jsonwss") == "clientes" and o.get("evento") == "entra":
+                await self.mandar_estado()
+            return
+        orden = o.get("wsrungui")
+        if orden is None:
+            return                       # mensajes propios u otras apps: se ignoran
+        if orden == "hola":
+            await self.mandar_estado()
+        elif orden == "ejecutar":
+            await self.orden_ejecutar(o)
+        elif orden == "cancelar":
+            await self.orden_cancelar(o)
+
+    def firma_ok(self, *partes, firma):
+        esperado = md5("|".join([self.clave, self.nonce, *partes]))
+        return isinstance(firma, str) and secrets.compare_digest(esperado, firma.lower())
+
+    async def orden_ejecutar(self, o):
+        cid = str(o.get("id", ""))[:64]
+        cmd = o.get("cmd", "")
+        if not cid or not isinstance(cmd, str) or not cmd.strip():
+            await self.mandar({"wsrun": "error", "id": cid, "detalle": "Orden incompleta"})
+            return
+        if not self.firma_ok(cid, cmd, firma=o.get("firma")):
+            log.warning("Firma incorrecta para %r", cmd)
+            await self.mandar({"wsrun": "error", "id": cid,
+                               "detalle": "Firma incorrecta: revisá la clave en wsrungui",
+                               "nonce": self.nonce})
+            return
+        if cid in self.ids_usados:
+            await self.mandar({"wsrun": "error", "id": cid, "detalle": "Orden repetida, no se ejecuta"})
+            return
+        self.ids_usados.add(cid)
+        if len(self.ids_usados) > 5000:
+            self.ids_usados = set(list(self.ids_usados)[-2500:])  # (los viejos no sirven igual: cambia el nonce al reiniciar)
+        asyncio.create_task(self.ejecutar(cid, cmd))
+
+    async def orden_cancelar(self, o):
+        cid = str(o.get("id", ""))
+        if not self.firma_ok("cancelar", cid, firma=o.get("firma")):
+            await self.mandar({"wsrun": "error", "id": cid, "detalle": "Firma incorrecta al cancelar"})
+            return
+        p = self.procesos.get(cid)
+        if p and p.returncode is None:
+            log.info("Cancelando %s", cid)
+            for sen in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sen)
+                except ProcessLookupError:
+                    break
+                try:
+                    await asyncio.wait_for(p.wait(), 2)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+
+    async def ejecutar(self, cid, cmd):
+        log.info("Ejecutar [%s] en %s: %s", cid, self.cwd, cmd)
+        await self.mandar({"wsrun": "inicio", "id": cid, "cmd": cmd, "cwd": self.cwd})
+        t0 = time.monotonic()
+        fd, archivo_pwd = tempfile.mkstemp(prefix="wsrun-pwd-")
+        os.close(fd)
+        # Los comandos usan las bibliotecas del sistema, no las del Python compilado.
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_LIBRARY")}
+        env.update({"WSRUN_CMD": cmd, "WSRUN_CWD": self.cwd, "WSRUN_PWD": archivo_pwd,
+                    "TERM": "dumb", "COLUMNS": str(self.args.columnas), "LANG": env.get("LANG", "C.UTF-8")})
+        truncado = False
+        codigo = -1
+        try:
+            p = await asyncio.create_subprocess_exec(
+                "bash", "-c", SCRIPT_BASH, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                start_new_session=True)
+        except Exception as e:
+            await self.mandar({"wsrun": "error", "id": cid, "detalle": f"No se pudo ejecutar: {e}"})
+            os.unlink(archivo_pwd)
+            return
+        self.procesos[cid] = p
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        buf, total, ultimo_envio = "", 0, time.monotonic()
+
+        async def vaciar():
+            nonlocal buf
+            while buf:
+                parte, buf = buf[:TROZO], buf[TROZO:]
+                await self.mandar({"wsrun": "salida", "id": cid, "texto": parte})
+
+        try:
+            while True:
+                try:
+                    datos = await asyncio.wait_for(p.stdout.read(4096), ENVIAR_CADA)
+                except asyncio.TimeoutError:
+                    await vaciar()
+                    ultimo_envio = time.monotonic()
+                    continue
+                if not datos:
+                    break
+                if total < self.args.max_salida:
+                    datos = datos[: self.args.max_salida - total]
+                    buf += dec.decode(datos)
+                    total += len(datos)
+                    if total >= self.args.max_salida:
+                        truncado = True
+                elif not truncado:
+                    truncado = True
+                if len(buf) >= TROZO or time.monotonic() - ultimo_envio >= ENVIAR_CADA:
+                    await vaciar()
+                    ultimo_envio = time.monotonic()
+            buf += dec.decode(b"", final=True)
+            await vaciar()
+            codigo = await p.wait()
+        finally:
+            self.procesos.pop(cid, None)
+            try:
+                with open(archivo_pwd, encoding="utf-8", errors="replace") as f:
+                    nuevo = f.read().strip()
+                if nuevo and os.path.isdir(nuevo):
+                    self.cwd = nuevo
+            except OSError:
+                pass
+            try:
+                os.unlink(archivo_pwd)
+            except OSError:
+                pass
+        seg = round(time.monotonic() - t0, 2)
+        log.info("Fin [%s] código %s en %.2f s", cid, codigo, seg)
+        await self.mandar({"wsrun": "fin", "id": cid, "codigo": codigo, "cwd": self.cwd,
+                           "segundos": seg, "truncado": truncado})
+
+    # ---------- conexión ----------
+    async def correr(self):
+        espera = 1
+        while True:
+            try:
+                self.ws = await Conexion.abrir(self.url())
+            except Exception as e:
+                log.warning("No se pudo conectar a %s (%s). Reintento en %d s", self.url(), e, espera)
+                await asyncio.sleep(espera)
+                espera = min(espera * 2, 30)
+                continue
+            espera = 1
+            log.info("Conectado a %s", self.url())
+            await self.mandar_estado()
+            try:
+                while True:
+                    msg = await asyncio.wait_for(self.ws.recibir(), SIN_NOTICIAS)
+                    await self.atender(msg)
+            except asyncio.TimeoutError:
+                log.warning("jsonwss no da señales hace %d s, se reconecta", SIN_NOTICIAS)
+            except (Cerrado, asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+                log.warning("Se cortó la conexión: %s", e or type(e).__name__)
+            finally:
+                self.ws.cerrar()
+                self.ws = None
+            await asyncio.sleep(1)
+
+
+# ---------------------------------------------------------------- auto-actualización
+async def git(*argumentos, timeout=60):
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_LIBRARY")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc = await asyncio.create_subprocess_exec(
+        "git", *argumentos, cwd=DIR, env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    try:
+        salida, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 1, "tiempo agotado"
+    return proc.returncode, salida.decode("utf-8", "replace").strip()
+
+
+async def vigilar_repo(cada):
+    """Si hay un commit nuevo en GitHub, lanza 'wsrun.sh actualizar' (detiene, git pull, reinicia)."""
+    try:
+        cod, rama = await git("rev-parse", "--abbrev-ref", "HEAD")
+    except FileNotFoundError:
+        log.warning("Auto-actualización desactivada: git no está instalado")
+        return
+    if cod != 0 or not os.path.exists(SCRIPT):
+        log.warning("Auto-actualización desactivada (no es un repositorio git o falta wsrun.sh)")
+        return
+    log.info("Auto-actualización activa: se revisa GitHub (rama %s) cada %d s", rama, cada)
+    while True:
+        await asyncio.sleep(cada)
+        cod, local = await git("rev-parse", "HEAD")
+        cod2, remoto = await git("ls-remote", "origin", f"refs/heads/{rama}")
+        if cod != 0 or cod2 != 0 or not remoto:
+            continue
+        remoto = remoto.split()[0]
+        if remoto == local:
+            continue
+        log.info("Hay cambios en GitHub (%s -> %s). Actualizando...", local[:7], remoto[:7])
+        subprocess.Popen(["bash", SCRIPT, "actualizar", *sys.argv[1:]], cwd=DIR,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+
+
+async def principal(args):
+    w = WsRun(args)
+    log.info("wsrun %s en %s (usuario %s). Sala: %s", VERSION, w.host, w.usuario, w.url())
+    log.info("Clave para wsrungui: %s", w.clave)
+    if args.revisar_cada > 0:
+        asyncio.create_task(vigilar_repo(args.revisar_cada))
+    await w.correr()
+
+
+def main():
+    p = argparse.ArgumentParser(description="Ejecuta en esta PC las órdenes de wsrungui que llegan por jsonwss")
+    p.add_argument("--servidor", default="ws://127.0.0.1:8765", help="jsonwss (por defecto ws://127.0.0.1:8765)")
+    p.add_argument("--sala", default="wsrun", help="sala de jsonwss (por defecto wsrun)")
+    p.add_argument("--max-salida", type=int, default=1024 * 1024, metavar="BYTES",
+                   help="máximo de salida que se manda por comando (por defecto 1 MB)")
+    p.add_argument("--columnas", type=int, default=60, help="ancho para comandos que lo usan (por defecto 60)")
+    p.add_argument("--revisar-cada", type=int, default=60, metavar="SEG",
+                   help="cada cuántos segundos buscar cambios en GitHub (0 = nunca; por defecto 60)")
+    p.add_argument("--mostrar-clave", action="store_true", help="muestra la clave y sale")
+    p.add_argument("--clave-nueva", metavar="CLAVE", help="cambia la clave y sale")
+    p.add_argument("--debug", action="store_true", help="registro más detallado")
+    args = p.parse_args()
+    logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.clave_nueva:
+        guardar_clave(args.clave_nueva)
+        print("Clave guardada en", ARCHIVO_CLAVE)
+        return
+    if args.mostrar_clave:
+        print(leer_clave())
+        return
+    try:
+        asyncio.run(principal(args))
+    except KeyboardInterrupt:
+        log.info("wsrun detenido")
+
+
+if __name__ == "__main__":
+    main()

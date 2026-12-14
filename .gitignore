@@ -1,0 +1,6 @@
+wsrun.clave
+wsrun.pid
+wsrun.log
+wsrun.args
+.wsrun.lock
+__pycache__/
