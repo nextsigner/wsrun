@@ -23,9 +23,19 @@ Mensajes (wsrungui -> wsrun, llevan la clave "wsrungui"):
     {"wsrungui": "hola"}                                    pide el estado
     {"wsrungui": "ejecutar", "id": "a1", "cmd": "ls -la", "firma": "..."}
     {"wsrungui": "cancelar", "id": "a1", "firma": "..."}    firma de "cancelar"
+    {"wsrungui": "descargar", "id": "d1", "url": "https://youtu.be/...", "firma": md5(clave|nonce|d1|descargar|url)}
+    {"wsrungui": "lista"}                                   pide la lista de audios descargados
+    {"wsrungui": "borrar", "nombre": "tema.mp3", "firma": md5(clave|nonce|borrar|nombre)}
 
 Mensajes (wsrun -> wsrungui, llevan la clave "wsrun"):
-    {"wsrun": "estado", "host", "usuario", "cwd", "nonce", "version", "corriendo": [ids]}
+    {"wsrun": "estado", "host", "usuario", "cwd", "nonce", "version", "corriendo": [ids], "http": 8766}
+    {"wsrun": "descarga", "id", "url", "estado": "inicio"|"progreso"|"listo"|"error",
+                          "porcentaje", "archivo", "detalle"}
+    {"wsrun": "lista", "archivos": [{"nombre", "bytes", "fecha"}]}   (los más nuevos primero)
+
+Descargas: "descargar" baja la url como mp3 con yt-dlp en la carpeta de
+descargas, y un servidor HTTP la sirve en http://IP-de-la-PC:8766/<nombre>
+para que wsrungui la reproduzca.
     {"wsrun": "inicio", "id", "cmd", "cwd"}
     {"wsrun": "salida", "id", "texto"}                     la salida va llegando por partes
     {"wsrun": "fin", "id", "codigo", "cwd", "segundos", "truncado"}
@@ -38,9 +48,13 @@ import base64
 import codecs
 import getpass
 import hashlib
+import html
 import json
 import logging
+import mimetypes
 import os
+import re
+import shutil
 import secrets
 import signal
 import socket
@@ -49,9 +63,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.0"
+VERSION = "1.1"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -239,6 +253,7 @@ class WsRun:
         self.cwd = os.path.expanduser("~")
         self.ids_usados = set()
         self.procesos = {}          # id -> proceso
+        self.bajando = set()        # urls que se están descargando
         self.ws = None
         self.host = socket.gethostname()
         try:
@@ -264,7 +279,7 @@ class WsRun:
     async def mandar_estado(self):
         await self.mandar({"wsrun": "estado", "host": self.host, "usuario": self.usuario,
                            "cwd": self.cwd, "nonce": self.nonce, "version": VERSION,
-                           "corriendo": list(self.procesos.keys())})
+                           "corriendo": list(self.procesos.keys()), "http": self.args.http_puerto})
 
     # ---------- órdenes ----------
     async def atender(self, msg):
@@ -288,6 +303,12 @@ class WsRun:
             await self.orden_ejecutar(o)
         elif orden == "cancelar":
             await self.orden_cancelar(o)
+        elif orden == "descargar":
+            await self.orden_descargar(o)
+        elif orden == "lista":
+            await self.mandar_lista()
+        elif orden == "borrar":
+            await self.orden_borrar(o)
 
     def firma_ok(self, *partes, firma):
         esperado = md5("|".join([self.clave, self.nonce, *partes]))
@@ -405,6 +426,124 @@ class WsRun:
         await self.mandar({"wsrun": "fin", "id": cid, "codigo": codigo, "cwd": self.cwd,
                            "segundos": seg, "truncado": truncado})
 
+    # ---------- descargas de audio (yt-dlp) ----------
+    async def mandar_lista(self):
+        await self.mandar({"wsrun": "lista", "archivos": listar_audios(self.args.descargas)})
+
+    async def orden_borrar(self, o):
+        nombre = o.get("nombre", "")
+        if not isinstance(nombre, str) or not self.firma_ok("borrar", nombre, firma=o.get("firma")):
+            await self.mandar({"wsrun": "error", "detalle": "Firma incorrecta al borrar"})
+            return
+        ruta = ruta_segura(self.args.descargas, nombre)
+        if ruta and os.path.isfile(ruta):
+            os.unlink(ruta)
+            log.info("Borrado %s", nombre)
+        await self.mandar_lista()
+
+    async def orden_descargar(self, o):
+        cid = str(o.get("id", ""))[:64]
+        url = o.get("url", "")
+        if not cid or not isinstance(url, str) or not re.match(r"^https?://\S+$", url.strip()):
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "error",
+                               "detalle": "No es una url válida"})
+            return
+        url = url.strip()
+        if not self.firma_ok(cid, "descargar", url, firma=o.get("firma")):
+            await self.mandar({"wsrun": "error", "id": cid,
+                               "detalle": "Firma incorrecta: revisá la clave en wsrungui", "nonce": self.nonce})
+            return
+        if cid in self.ids_usados:
+            return
+        self.ids_usados.add(cid)
+        if url in self.bajando:
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "error",
+                               "detalle": "Esa url ya se está descargando"})
+            return
+        asyncio.create_task(self.descargar(cid, url))
+
+    def comando_ytdlp(self):
+        c = shutil.which(self.args.ytdlp) or (self.args.ytdlp if os.path.isfile(self.args.ytdlp) else None)
+        if c:
+            return [c]
+        try:                                   # yt-dlp instalado con pip en este mismo Python
+            import yt_dlp  # noqa: F401
+            return [sys.executable, "-m", "yt_dlp"]
+        except Exception:
+            return None
+
+    async def descargar(self, cid, url):
+        carpeta = self.args.descargas
+        os.makedirs(carpeta, exist_ok=True)
+        ytdlp = self.comando_ytdlp()
+        if not ytdlp:
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "error",
+                               "detalle": "No se encontró yt-dlp en la PC"})
+            return
+        log.info("Descargar [%s] %s", cid, url)
+        self.bajando.add(url)
+        await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "inicio"})
+        antes = {n: os.path.getmtime(os.path.join(carpeta, n)) for n in os.listdir(carpeta)}
+        t0 = time.time()
+        # yt-dlp corre como el alias dlp: con las bibliotecas de OpenSSL nuevas.
+        env = dict(os.environ)
+        libs = [d for d in self.args.ytdlp_libs.split(":") if d and os.path.isdir(d)]
+        actuales = [d for d in env.get("LD_LIBRARY_PATH", "").split(":") if d]
+        env["LD_LIBRARY_PATH"] = ":".join(libs + [d for d in actuales if d not in libs])
+        cmd = ytdlp + ["--no-playlist", "--newline", "--no-mtime", "-x", "--audio-format", "mp3",
+                       "--audio-quality", "0", "-P", carpeta, "-o", "%(title).80s [%(id)s].%(ext)s", url]
+        archivo, ultimo_error, ultimo_aviso, codigo = None, "", 0.0, -1
+        try:
+            p = await asyncio.create_subprocess_exec(
+                *cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        except Exception as e:
+            self.bajando.discard(url)
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "error",
+                               "detalle": f"No se pudo ejecutar yt-dlp: {e}"})
+            return
+        self.procesos[cid] = p
+        try:
+            while True:
+                linea = await p.stdout.readline()
+                if not linea:
+                    break
+                linea = linea.decode("utf-8", "replace").strip()
+                if not linea:
+                    continue
+                log.debug("yt-dlp: %s", linea)
+                m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", linea)
+                if m and time.monotonic() - ultimo_aviso >= 1:
+                    ultimo_aviso = time.monotonic()
+                    await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "progreso",
+                                       "porcentaje": float(m.group(1))})
+                for patron in (r"\[ExtractAudio\] Destination: (.+)$",
+                               r"\[ExtractAudio\] Not converting audio (.+?); file is already",
+                               r"\[download\] (.+\.mp3) has already been downloaded"):
+                    m = re.search(patron, linea)
+                    if m:
+                        archivo = os.path.basename(m.group(1).strip())
+                if linea.startswith("ERROR"):
+                    ultimo_error = linea
+            codigo = await p.wait()
+        finally:
+            self.procesos.pop(cid, None)
+            self.bajando.discard(url)
+        # Por si no se pudo leer el nombre: el mp3 nuevo o modificado de la carpeta.
+        if not archivo or not os.path.isfile(os.path.join(carpeta, archivo)):
+            nuevos = [n for n in os.listdir(carpeta) if n.lower().endswith(".mp3")
+                      and os.path.getmtime(os.path.join(carpeta, n)) >= t0 - 1 and antes.get(n) != os.path.getmtime(os.path.join(carpeta, n))]
+            nuevos.sort(key=lambda n: os.path.getmtime(os.path.join(carpeta, n)), reverse=True)
+            archivo = nuevos[0] if nuevos else None
+        if codigo == 0 and archivo:
+            log.info("Descargado [%s] %s", cid, archivo)
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "listo", "archivo": archivo})
+        else:
+            detalle = "cancelada" if codigo < 0 else (ultimo_error or f"yt-dlp terminó con código {codigo}")
+            log.warning("Descarga fallida [%s]: %s", cid, detalle)
+            await self.mandar({"wsrun": "descarga", "id": cid, "url": url, "estado": "error", "detalle": detalle})
+        await self.mandar_lista()
+
     # ---------- conexión ----------
     async def correr(self):
         espera = 1
@@ -431,6 +570,111 @@ class WsRun:
                 self.ws.cerrar()
                 self.ws = None
             await asyncio.sleep(1)
+
+
+# ---------------------------------------------------------------- servidor HTTP de audios
+EXT_AUDIO = (".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".webm")
+
+
+def listar_audios(carpeta, maximo=300):
+    try:
+        nombres = os.listdir(carpeta)
+    except OSError:
+        return []
+    L = []
+    for n in nombres:
+        ruta = os.path.join(carpeta, n)
+        if n.lower().endswith(EXT_AUDIO) and os.path.isfile(ruta):
+            st = os.stat(ruta)
+            L.append({"nombre": n, "bytes": st.st_size, "fecha": int(st.st_mtime)})
+    L.sort(key=lambda a: a["fecha"], reverse=True)
+    return L[:maximo]
+
+
+def ruta_segura(carpeta, nombre):
+    """Ruta del archivo dentro de la carpeta, o None si intenta salirse."""
+    if not nombre or "/" in nombre or "\\" in nombre or nombre.startswith("."):
+        return None
+    return os.path.join(carpeta, nombre)
+
+
+class ServidorHttp:
+    """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)."""
+
+    def __init__(self, carpeta):
+        self.carpeta = carpeta
+
+    async def responder(self, writer, codigo, texto, cabeceras, cuerpo=b""):
+        lineas = [f"HTTP/1.1 {codigo} {texto}"] + [f"{k}: {v}" for k, v in cabeceras.items()]
+        lineas += ["Access-Control-Allow-Origin: *", "Connection: close", "", ""]
+        writer.write("\r\n".join(lineas).encode("utf-8") + cuerpo)
+        await writer.drain()
+
+    async def atender(self, reader, writer):
+        try:
+            datos = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
+            lineas = datos.decode("latin-1").split("\r\n")
+            partes = lineas[0].split(" ")
+            if len(partes) < 2 or partes[0] not in ("GET", "HEAD"):
+                await self.responder(writer, 405, "Method Not Allowed", {"Content-Length": 0})
+                return
+            metodo = partes[0]
+            cab = {}
+            for l in lineas[1:]:
+                if ":" in l:
+                    k, v = l.split(":", 1)
+                    cab[k.strip().lower()] = v.strip()
+            ruta = unquote(partes[1].split("?", 1)[0])
+            if ruta in ("/", "/lista.json"):
+                L = listar_audios(self.carpeta)
+                if ruta == "/lista.json":
+                    cuerpo, tipo = json.dumps(L, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8"
+                else:
+                    filas = "".join(f'<li><a href="/{quote(a["nombre"])}">{html.escape(a["nombre"])}</a></li>' for a in L)
+                    cuerpo = ("<!doctype html><meta charset=utf-8><title>wsrun</title>"
+                              "<body style='background:#000;color:#fff;font:bold 22px sans-serif'>"
+                              f"<h1>Audios de wsrun</h1><ul>{filas}</ul>").replace("<a ", "<a style='color:#fff' ").encode("utf-8")
+                    tipo = "text/html; charset=utf-8"
+                await self.responder(writer, 200, "OK", {"Content-Type": tipo, "Content-Length": len(cuerpo)},
+                                     b"" if metodo == "HEAD" else cuerpo)
+                return
+            archivo = ruta_segura(self.carpeta, ruta.lstrip("/"))
+            if not archivo or not os.path.isfile(archivo):
+                await self.responder(writer, 404, "Not Found", {"Content-Length": 0})
+                return
+            total = os.path.getsize(archivo)
+            ini, fin, codigo, texto = 0, total - 1, 200, "OK"
+            m = re.match(r"bytes=(\d*)-(\d*)$", cab.get("range", ""))
+            if m and total > 0 and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    ini = int(m.group(1))
+                    fin = min(int(m.group(2)), total - 1) if m.group(2) else total - 1
+                else:
+                    ini = max(0, total - int(m.group(2)))
+                if ini > fin or ini >= total:
+                    await self.responder(writer, 416, "Range Not Satisfiable",
+                                         {"Content-Range": f"bytes */{total}", "Content-Length": 0})
+                    return
+                codigo, texto = 206, "Partial Content"
+            largo = fin - ini + 1 if total else 0
+            cabeceras = {"Content-Type": mimetypes.guess_type(archivo)[0] or "application/octet-stream",
+                         "Content-Length": largo, "Accept-Ranges": "bytes"}
+            if codigo == 206:
+                cabeceras["Content-Range"] = f"bytes {ini}-{fin}/{total}"
+            await self.responder(writer, codigo, texto, cabeceras)
+            if metodo == "GET" and largo > 0:
+                with open(archivo, "rb") as f:
+                    await asyncio.get_running_loop().sendfile(writer.transport, f, ini, largo)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                ConnectionError, OSError):
+            pass
+        except Exception as e:
+            log.debug("HTTP: %s", e)
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- auto-actualización
@@ -481,6 +725,14 @@ async def principal(args):
     log.info("Clave para wsrungui: %s", w.clave)
     if args.revisar_cada > 0:
         asyncio.create_task(vigilar_repo(args.revisar_cada))
+    os.makedirs(args.descargas, exist_ok=True)
+    if args.http_puerto > 0:
+        try:
+            srv = await asyncio.start_server(ServidorHttp(args.descargas).atender, "0.0.0.0", args.http_puerto)
+            log.info("Audios en http://<IP de la PC>:%d/  (carpeta %s)", args.http_puerto, args.descargas)
+            asyncio.create_task(srv.serve_forever())
+        except OSError as e:
+            log.error("No se pudo abrir el servidor HTTP en el puerto %d: %s", args.http_puerto, e)
     await w.correr()
 
 
@@ -493,6 +745,13 @@ def main():
     p.add_argument("--columnas", type=int, default=60, help="ancho para comandos que lo usan (por defecto 60)")
     p.add_argument("--revisar-cada", type=int, default=60, metavar="SEG",
                    help="cada cuántos segundos buscar cambios en GitHub (0 = nunca; por defecto 60)")
+    p.add_argument("--descargas", default=os.path.join(DIR, "descargas"), metavar="CARPETA",
+                   help="dónde se guardan los mp3 (por defecto la carpeta descargas de wsrun)")
+    p.add_argument("--http-puerto", type=int, default=8766, metavar="PUERTO",
+                   help="puerto del servidor HTTP de audios (0 = apagado; por defecto 8766)")
+    p.add_argument("--ytdlp", default="yt-dlp", help="programa yt-dlp (por defecto yt-dlp)")
+    p.add_argument("--ytdlp-libs", default="/home/ns/openssl/lib", metavar="CARPETAS",
+                   help="bibliotecas para yt-dlp, como el alias dlp (por defecto /home/ns/openssl/lib)")
     p.add_argument("--mostrar-clave", action="store_true", help="muestra la clave y sale")
     p.add_argument("--clave-nueva", metavar="CLAVE", help="cambia la clave y sale")
     p.add_argument("--debug", action="store_true", help="registro más detallado")

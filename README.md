@@ -15,6 +15,18 @@ wsrungui (celular, Runik)  ──JSON──>  jsonwss (sala "wsrun")  ──JSON
 - La salida (pantalla y errores) se manda mientras va saliendo; hasta 1 MB por comando.
 - Los comandos no tienen teclado: lo que pida escribir algo (`sudo` con contraseña, `nano`, `top`) no sirve. Para cortar uno que no termina está el botón **Cancelar** de wsrungui.
 - Si se corta jsonwss, wsrun se reconecta solo.
+- **Descargas de audio:** cuando en el celular se copia una url (por ejemplo de
+  YouTube), wsrungui se la manda a wsrun, que la baja como **mp3 con yt-dlp** en
+  la carpeta `descargas/` y la sirve por HTTP en `http://IP-de-la-PC:8766/`
+  para que wsrungui la reproduzca. Desde un navegador, `http://IP-de-la-PC:8766/`
+  muestra la lista.
+
+## yt-dlp
+
+wsrun llama a `yt-dlp` igual que el alias `dlp`: con
+`LD_LIBRARY_PATH=/home/ns/openssl/lib`. Hace falta `ffmpeg` para pasar a mp3.
+Se descarga solo el video de la url (si es de una lista, no baja la lista entera).
+Si el firewall está activo: `sudo ufw allow 8766/tcp`.
 
 ## Instalar en la PC (Lubuntu 16.04, usuario ns)
 
@@ -56,6 +68,10 @@ Opciones de `wsrun.py`:
 | `--servidor ws://IP:puerto` | Dónde está jsonwss (por defecto `ws://127.0.0.1:8765`) |
 | `--sala wsrun` | Sala de jsonwss (por defecto `wsrun`; tiene que ser la misma que en wsrungui) |
 | `--max-salida 1048576` | Máximo de salida por comando, en bytes |
+| `--descargas CARPETA` | Dónde se guardan los mp3 (por defecto `descargas/` dentro de wsrun) |
+| `--http-puerto 8766` | Puerto del servidor HTTP de audios (0 = apagado) |
+| `--ytdlp yt-dlp` | Programa yt-dlp (ruta completa si no está en el PATH) |
+| `--ytdlp-libs /home/ns/openssl/lib` | Bibliotecas para yt-dlp, como el alias `dlp` |
 | `--revisar-cada 60` | Cada cuántos segundos buscar cambios en GitHub (0 = nunca) |
 
 ## Seguridad
@@ -69,6 +85,8 @@ lo corre. Por eso:
   puede repetir (cada id sirve una sola vez) ni modificar.
 - Lo que **sí** ven todos los de la sala `wsrun` son los comandos y su salida
   (jsonwss reenvía todo a todos). No ejecutes nada que muestre contraseñas.
+- El servidor HTTP de audios no pide clave: cualquiera de la red local puede
+  escuchar o bajar los mp3 de `descargas/` (solo esa carpeta).
 - No correr wsrun como root.
 
 ## Protocolo
@@ -79,6 +97,9 @@ wsrungui → wsrun (clave `"wsrungui"`):
 {"wsrungui": "hola"}
 {"wsrungui": "ejecutar", "id": "k3x9", "cmd": "ls -la", "firma": "md5(clave|nonce|k3x9|ls -la)"}
 {"wsrungui": "cancelar", "id": "k3x9", "firma": "md5(clave|nonce|cancelar|k3x9)"}
+{"wsrungui": "descargar", "id": "d1", "url": "https://youtu.be/…", "firma": "md5(clave|nonce|d1|descargar|url)"}
+{"wsrungui": "lista"}
+{"wsrungui": "borrar", "nombre": "tema [id].mp3", "firma": "md5(clave|nonce|borrar|nombre)"}
 ```
 
 wsrun → wsrungui (clave `"wsrun"`):
@@ -89,6 +110,12 @@ wsrun → wsrungui (clave `"wsrun"`):
 {"wsrun": "salida", "id": "k3x9", "texto": "total 48\n…"}
 {"wsrun": "fin", "id": "k3x9", "codigo": 0, "cwd": "/home/ns", "segundos": 0.02, "truncado": false}
 {"wsrun": "error", "id": "k3x9", "detalle": "Firma incorrecta: revisá la clave en wsrungui"}
+{"wsrun": "descarga", "id": "d1", "url": "…", "estado": "progreso", "porcentaje": 45.3}
+{"wsrun": "descarga", "id": "d1", "url": "…", "estado": "listo", "archivo": "Tema [id].mp3"}
+{"wsrun": "descarga", "id": "d1", "url": "…", "estado": "error", "detalle": "ERROR: …"}
+{"wsrun": "lista", "archivos": [{"nombre": "Tema [id].mp3", "bytes": 4100000, "fecha": 1797293877}]}
 ```
+
+El estado trae `"http": 8766`: el audio está en `http://IP-de-la-PC:8766/<nombre con encodeURIComponent>`.
 
 `codigo` negativo = cortado por una señal (por ejemplo -15 al cancelar).
