@@ -40,12 +40,16 @@ para que wsrungui la reproduzca.
     {"wsrun": "salida", "id", "texto"}                     la salida va llegando por partes
     {"wsrun": "fin", "id", "codigo", "cwd", "segundos", "truncado"}
     {"wsrun": "error", "id", "detalle"}
+
+Proyectos de audio-mix: por el mismo servidor HTTP, en /mix/ (ver README.md).
+Los pedidos que llegan por un túnel (ngrok) y no son de /mix/ se pasan a jsonwss.
 """
 
 import argparse
 import asyncio
 import base64
 import codecs
+import collections
 import getpass
 import hashlib
 import html
@@ -65,7 +69,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.1"
+VERSION = "1.2"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -598,11 +602,169 @@ def ruta_segura(carpeta, nombre):
     return os.path.join(carpeta, nombre)
 
 
-class ServidorHttp:
-    """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)."""
+MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
-    def __init__(self, carpeta):
+
+class ErrorHttp(Exception):
+    def __init__(self, codigo, detalle, **extra):
+        super().__init__(detalle)
+        self.codigo, self.cuerpo = codigo, {"error": detalle, **extra}
+
+
+class ServidorHttp:
+    """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)
+    y guarda los proyectos de audio-mix (/mix/...)."""
+
+    def __init__(self, carpeta, wsrun=None, proyectos=None, tunel_puerto=0):
         self.carpeta = carpeta
+        self.wsrun = wsrun                  # para comprobar las firmas
+        self.proyectos = proyectos
+        self.tunel_puerto = tunel_puerto
+        self.ids = collections.deque(maxlen=5000)   # ids de pedidos ya usados
+
+    # ---------- túnel ----------
+    async def pasar(self, datos, reader, writer):
+        """Pasa la conexión tal cual a jsonwss (juegos por internet con ngrok)."""
+        try:
+            r2, w2 = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self.tunel_puerto), 5)
+        except (OSError, asyncio.TimeoutError):
+            await self.responder(writer, 502, "Bad Gateway", {"Content-Length": 0})
+            return
+
+        async def copiar(de, a):
+            try:
+                while True:
+                    d = await de.read(65536)
+                    if not d:
+                        break
+                    a.write(d)
+                    await a.drain()
+                a.write_eof()
+            except (ConnectionError, OSError):
+                pass
+
+        ida = None
+        try:
+            w2.write(datos)
+            await w2.drain()
+            ida = asyncio.create_task(copiar(reader, w2))
+            await copiar(r2, writer)         # termina cuando jsonwss cierra
+        finally:
+            if ida:
+                ida.cancel()
+            w2.close()
+
+    # ---------- audio-mix ----------
+    async def responder_json(self, writer, obj, codigo=200):
+        cuerpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        await self.responder(writer, codigo, "OK" if codigo < 400 else "Error",
+                             {"Content-Type": "application/json; charset=utf-8",
+                              "Content-Length": len(cuerpo), "Cache-Control": "no-store"}, cuerpo)
+
+    def comprobar_firma(self, cab, metodo, ruta):
+        """X-Id + X-Firma = md5(clave|nonce|id|mix|METODO|ruta). Cada id sirve una sola vez."""
+        cid = cab.get("x-id", "")
+        if not 8 <= len(cid) <= 64 or not self.wsrun.firma_ok(cid, "mix", metodo, ruta, firma=cab.get("x-firma")):
+            raise ErrorHttp(403, "Firma incorrecta: revisá la clave de wsrun", nonce=self.wsrun.nonce)
+        if cid in self.ids:
+            raise ErrorHttp(403, "Pedido repetido")
+        self.ids.append(cid)
+
+    def listar_proyectos(self):
+        L = []
+        try:
+            nombres = os.listdir(self.proyectos)
+        except OSError:
+            return L
+        for n in nombres:
+            ruta = os.path.join(self.proyectos, n, "proyecto.json")
+            if os.path.isfile(ruta):
+                L.append({"nombre": n, "fecha": int(os.path.getmtime(ruta))})
+        L.sort(key=lambda p: p["fecha"], reverse=True)
+        return L
+
+    async def recibir_archivo(self, reader, writer, cab, destino):
+        try:
+            largo = int(cab.get("content-length", ""))
+        except ValueError:
+            raise ErrorHttp(411, "Falta el tamaño del archivo")
+        if not 0 <= largo <= MAX_ARCHIVO:
+            raise ErrorHttp(413, "El archivo es demasiado grande")
+        carpeta = os.path.dirname(destino)
+        os.makedirs(carpeta, exist_ok=True)
+        if shutil.disk_usage(carpeta).free < largo + 100 * 1024 * 1024:
+            raise ErrorHttp(507, "No hay espacio en el disco de la PC")
+        if cab.get("expect", "").lower() == "100-continue":
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
+        # Primero con otro nombre: si se corta la subida, queda el archivo anterior
+        fd, temporal = tempfile.mkstemp(prefix=".subiendo-", dir=carpeta)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                falta = largo
+                while falta > 0:
+                    d = await asyncio.wait_for(reader.read(min(falta, 65536)), 60)
+                    if not d:
+                        raise ConnectionError("subida cortada")
+                    f.write(d)
+                    falta -= len(d)
+            os.chmod(temporal, 0o644)
+            os.replace(temporal, destino)
+        except BaseException:
+            try:
+                os.unlink(temporal)
+            except OSError:
+                pass
+            raise
+        return largo
+
+    async def descartar(self, reader, cab):
+        """Lee lo que falte de una subida rechazada: si se corta antes, la app no llega a ver el error."""
+        falta = int(cab["content-length"]) if cab.get("content-length", "").isdigit() else 0
+        falta = min(falta, 50 * 1024 * 1024)
+        while falta > 0:
+            d = await asyncio.wait_for(reader.read(min(falta, 65536)), 10)
+            if not d:
+                break
+            falta -= len(d)
+
+    async def atender_mix(self, metodo, ruta, cab, reader, writer):
+        partes = ruta.strip("/").split("/")[1:]
+        if partes == ["estado"]:            # lo único sin firma: hace falta el nonce para firmar
+            await self.responder_json(writer, {"wsrun": VERSION, "host": self.wsrun.host, "nonce": self.wsrun.nonce})
+            return
+        self.comprobar_firma(cab, metodo, ruta)
+        if metodo == "GET" and partes == ["audios"]:
+            await self.responder_json(writer, listar_audios(self.carpeta))
+        elif metodo == "GET" and len(partes) == 2 and partes[0] == "audio":
+            await self.mandar_archivo(writer, metodo, ruta_segura(self.carpeta, partes[1]), cab)
+        elif metodo == "GET" and partes == ["proyectos"]:
+            await self.responder_json(writer, self.listar_proyectos())
+        elif len(partes) in (2, 3) and partes[0] == "proyecto":
+            carpeta = ruta_segura(self.proyectos, partes[1])
+            if not carpeta or len(partes[1].encode("utf-8")) > 200:
+                raise ErrorHttp(400, "Nombre de proyecto no válido")
+            if metodo == "GET" and len(partes) == 2:
+                L = []
+                if os.path.isdir(carpeta):
+                    L = [{"nombre": n, "bytes": os.path.getsize(os.path.join(carpeta, n))}
+                         for n in sorted(os.listdir(carpeta)) if not n.startswith(".")]
+                await self.responder_json(writer, L)
+                return
+            archivo = ruta_segura(carpeta, partes[2]) if len(partes) == 3 else None
+            if not archivo or len(partes[2].encode("utf-8")) > 240 \
+                    or not (partes[2] == "proyecto.json" or partes[2].lower().endswith(EXT_AUDIO)):
+                raise ErrorHttp(400, "Nombre de archivo no válido")
+            if metodo == "GET":
+                await self.mandar_archivo(writer, metodo, archivo, cab)
+            elif metodo == "PUT":
+                n = await self.recibir_archivo(reader, writer, cab, archivo)
+                log.info("audio-mix: guardado %s/%s (%d bytes)", partes[1], partes[2], n)
+                await self.responder_json(writer, {"ok": True, "bytes": n})
+            else:
+                raise ErrorHttp(405, "Pedido no válido")
+        else:
+            raise ErrorHttp(404, "No existe")
 
     async def responder(self, writer, codigo, texto, cabeceras, cuerpo=b""):
         lineas = [f"HTTP/1.1 {codigo} {texto}"] + [f"{k}: {v}" for k, v in cabeceras.items()]
@@ -610,21 +772,63 @@ class ServidorHttp:
         writer.write("\r\n".join(lineas).encode("utf-8") + cuerpo)
         await writer.drain()
 
+    async def mandar_archivo(self, writer, metodo, archivo, cab):
+        if not archivo or not os.path.isfile(archivo):
+            await self.responder(writer, 404, "Not Found", {"Content-Length": 0})
+            return
+        total = os.path.getsize(archivo)
+        ini, fin, codigo, texto = 0, total - 1, 200, "OK"
+        m = re.match(r"bytes=(\d*)-(\d*)$", cab.get("range", ""))
+        if m and total > 0 and (m.group(1) or m.group(2)):
+            if m.group(1):
+                ini = int(m.group(1))
+                fin = min(int(m.group(2)), total - 1) if m.group(2) else total - 1
+            else:
+                ini = max(0, total - int(m.group(2)))
+            if ini > fin or ini >= total:
+                await self.responder(writer, 416, "Range Not Satisfiable",
+                                     {"Content-Range": f"bytes */{total}", "Content-Length": 0})
+                return
+            codigo, texto = 206, "Partial Content"
+        largo = fin - ini + 1 if total else 0
+        cabeceras = {"Content-Type": mimetypes.guess_type(archivo)[0] or "application/octet-stream",
+                     "Content-Length": largo, "Accept-Ranges": "bytes"}
+        if codigo == 206:
+            cabeceras["Content-Range"] = f"bytes {ini}-{fin}/{total}"
+        await self.responder(writer, codigo, texto, cabeceras)
+        if metodo == "GET" and largo > 0:
+            with open(archivo, "rb") as f:
+                await asyncio.get_running_loop().sendfile(writer.transport, f, ini, largo)
+
     async def atender(self, reader, writer):
         try:
             datos = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 15)
             lineas = datos.decode("latin-1").split("\r\n")
             partes = lineas[0].split(" ")
-            if len(partes) < 2 or partes[0] not in ("GET", "HEAD"):
-                await self.responder(writer, 405, "Method Not Allowed", {"Content-Length": 0})
-                return
             metodo = partes[0]
             cab = {}
             for l in lineas[1:]:
                 if ":" in l:
                     k, v = l.split(":", 1)
                     cab[k.strip().lower()] = v.strip()
-            ruta = unquote(partes[1].split("?", 1)[0])
+            ruta = unquote(partes[1].split("?", 1)[0]) if len(partes) > 1 else ""
+            if self.wsrun and ruta.startswith("/mix/"):
+                try:
+                    await self.atender_mix(metodo, ruta, cab, reader, writer)
+                except ErrorHttp as e:
+                    await self.responder_json(writer, e.cuerpo, e.codigo)
+                    await self.descartar(reader, cab)
+                return
+            # Por internet solo se llega a /mix/, que pide firma. Lo demás es de los juegos.
+            if "x-forwarded-for" in cab:
+                if self.tunel_puerto > 0:
+                    await self.pasar(datos, reader, writer)
+                else:
+                    await self.responder(writer, 404, "Not Found", {"Content-Length": 0})
+                return
+            if metodo not in ("GET", "HEAD"):
+                await self.responder(writer, 405, "Method Not Allowed", {"Content-Length": 0})
+                return
             if ruta in ("/", "/lista.json"):
                 L = listar_audios(self.carpeta)
                 if ruta == "/lista.json":
@@ -638,33 +842,7 @@ class ServidorHttp:
                 await self.responder(writer, 200, "OK", {"Content-Type": tipo, "Content-Length": len(cuerpo)},
                                      b"" if metodo == "HEAD" else cuerpo)
                 return
-            archivo = ruta_segura(self.carpeta, ruta.lstrip("/"))
-            if not archivo or not os.path.isfile(archivo):
-                await self.responder(writer, 404, "Not Found", {"Content-Length": 0})
-                return
-            total = os.path.getsize(archivo)
-            ini, fin, codigo, texto = 0, total - 1, 200, "OK"
-            m = re.match(r"bytes=(\d*)-(\d*)$", cab.get("range", ""))
-            if m and total > 0 and (m.group(1) or m.group(2)):
-                if m.group(1):
-                    ini = int(m.group(1))
-                    fin = min(int(m.group(2)), total - 1) if m.group(2) else total - 1
-                else:
-                    ini = max(0, total - int(m.group(2)))
-                if ini > fin or ini >= total:
-                    await self.responder(writer, 416, "Range Not Satisfiable",
-                                         {"Content-Range": f"bytes */{total}", "Content-Length": 0})
-                    return
-                codigo, texto = 206, "Partial Content"
-            largo = fin - ini + 1 if total else 0
-            cabeceras = {"Content-Type": mimetypes.guess_type(archivo)[0] or "application/octet-stream",
-                         "Content-Length": largo, "Accept-Ranges": "bytes"}
-            if codigo == 206:
-                cabeceras["Content-Range"] = f"bytes {ini}-{fin}/{total}"
-            await self.responder(writer, codigo, texto, cabeceras)
-            if metodo == "GET" and largo > 0:
-                with open(archivo, "rb") as f:
-                    await asyncio.get_running_loop().sendfile(writer.transport, f, ini, largo)
+            await self.mandar_archivo(writer, metodo, ruta_segura(self.carpeta, ruta.lstrip("/")), cab)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
                 ConnectionError, OSError):
             pass
@@ -728,7 +906,8 @@ async def principal(args):
     os.makedirs(args.descargas, exist_ok=True)
     if args.http_puerto > 0:
         try:
-            srv = await asyncio.start_server(ServidorHttp(args.descargas).atender, "0.0.0.0", args.http_puerto)
+            srv = await asyncio.start_server(
+                ServidorHttp(args.descargas, w, args.proyectos, args.tunel_puerto).atender, "0.0.0.0", args.http_puerto)
             log.info("Audios en http://<IP de la PC>:%d/  (carpeta %s)", args.http_puerto, args.descargas)
             asyncio.create_task(srv.serve_forever())
         except OSError as e:
@@ -749,6 +928,10 @@ def main():
                    help="dónde se guardan los mp3 (por defecto la carpeta descargas de wsrun)")
     p.add_argument("--http-puerto", type=int, default=8766, metavar="PUERTO",
                    help="puerto del servidor HTTP de audios (0 = apagado; por defecto 8766)")
+    p.add_argument("--proyectos", default=os.path.join(DIR, "proyectos"), metavar="CARPETA",
+                   help="dónde se guardan los proyectos de audio-mix (por defecto la carpeta proyectos de wsrun)")
+    p.add_argument("--tunel-puerto", type=int, default=8770, metavar="PUERTO",
+                   help="jsonwss al que se pasa lo que llega por un túnel y no es de audio-mix (0 = nada; por defecto 8770)")
     p.add_argument("--ytdlp", default="yt-dlp", help="programa yt-dlp (por defecto yt-dlp)")
     p.add_argument("--ytdlp-libs", default="/home/ns/openssl/lib", metavar="CARPETAS",
                    help="bibliotecas para yt-dlp, como el alias dlp (por defecto /home/ns/openssl/lib)")

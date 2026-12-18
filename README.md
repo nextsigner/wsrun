@@ -70,9 +70,36 @@ Opciones de `wsrun.py`:
 | `--max-salida 1048576` | Máximo de salida por comando, en bytes |
 | `--descargas CARPETA` | Dónde se guardan los mp3 (por defecto `descargas/` dentro de wsrun) |
 | `--http-puerto 8766` | Puerto del servidor HTTP de audios (0 = apagado) |
+| `--proyectos CARPETA` | Dónde se guardan los proyectos de audio-mix (por defecto `proyectos/` dentro de wsrun) |
+| `--tunel-puerto 8770` | jsonwss al que se pasa lo que llega por ngrok y no es de audio-mix (0 = nada) |
 | `--ytdlp yt-dlp` | Programa yt-dlp (ruta completa si no está en el PATH) |
 | `--ytdlp-libs /home/ns/openssl/lib` | Bibliotecas para yt-dlp, como el alias `dlp` |
 | `--revisar-cada 60` | Cada cuántos segundos buscar cambios en GitHub (0 = nunca) |
+
+## Proyectos de audio-mix
+
+El servidor HTTP también guarda los proyectos de
+[audio-mix](https://github.com/nextsigner/audio-mix), cada uno en su carpeta:
+`proyectos/<nombre>/proyecto.json` más la pista y las voces.
+
+| Pedido | Qué hace |
+|---|---|
+| `GET /mix/estado` | `{"wsrun", "host", "nonce"}` (sin firma) |
+| `GET /mix/audios` | Lista de `descargas/` |
+| `GET /mix/audio/<nombre>` | Baja un audio de `descargas/` |
+| `GET /mix/proyectos` | Lista de proyectos |
+| `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
+| `GET` o `PUT /mix/proyecto/<nombre>/<archivo>` | Baja o guarda un archivo (hasta 500 MB) |
+
+Todos, salvo `estado`, llevan las cabeceras `X-Id` (uno distinto por pedido) y
+`X-Firma` = `md5(clave|nonce|id|mix|METODO|ruta)`, con la ruta sin codificar.
+
+### Desde internet (ngrok)
+
+El túnel tiene que apuntar al puerto de wsrun: `ngrok http 8766`, en lugar de 8770. Por el túnel,
+wsrun atiende solo `/mix/`, siempre con firma, y **pasa todo lo demás a jsonwss en el puerto 8770**
+(los juegos siguen funcionando con la misma dirección). La lista de audios de `descargas/` y los
+comandos no quedan a la vista desde internet.
 
 ## Seguridad
 
