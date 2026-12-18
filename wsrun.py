@@ -69,7 +69,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.2"
+VERSION = "1.3"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -602,6 +602,8 @@ def ruta_segura(carpeta, nombre):
     return os.path.join(carpeta, nombre)
 
 
+EXT_AUDIOMIX = (".mp3", ".wav", ".flac")          # lo que sabe leer audio-mix
+EXT_SUBIR = EXT_AUDIOMIX + (".m4a", ".aac", ".ogg", ".oga", ".opus", ".wma", ".mp4", ".webm", ".amr", ".3gp")
 MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
 
@@ -621,6 +623,8 @@ class ServidorHttp:
         self.proyectos = proyectos
         self.tunel_puerto = tunel_puerto
         self.ids = collections.deque(maxlen=5000)   # ids de pedidos ya usados
+        self.conversiones = {}              # nombre del mp3 -> "convirtiendo", "listo" o el error
+        self.tareas = set()
 
     # ---------- túnel ----------
     async def pasar(self, datos, reader, writer):
@@ -718,6 +722,67 @@ class ServidorHttp:
             raise
         return largo
 
+    def nombre_libre(self, nombre):
+        base, ext = os.path.splitext(nombre)
+        n, i = nombre, 2
+        while os.path.exists(os.path.join(self.carpeta, n)) or self.conversiones.get(n) == "convirtiendo":
+            n, i = f"{base} {i}{ext}", i + 1
+        return n
+
+    async def recibir_audio(self, reader, writer, cab, nombre):
+        """Suma un audio a descargas/. Si no es mp3, wav ni flac, lo pasa a mp3 con ffmpeg."""
+        if not ruta_segura(self.carpeta, nombre) or len(nombre.encode("utf-8")) > 230 \
+                or not nombre.lower().endswith(EXT_SUBIR):
+            raise ErrorHttp(400, "Ese archivo no se puede subir")
+        if nombre.lower().endswith(EXT_AUDIOMIX):
+            nombre = self.nombre_libre(nombre)
+            await self.recibir_archivo(reader, writer, cab, os.path.join(self.carpeta, nombre))
+            log.info("audio-mix: audio subido %s", nombre)
+            await self.responder_json(writer, {"nombre": nombre, "convirtiendo": False})
+            return
+        os.makedirs(self.carpeta, exist_ok=True)
+        final = self.nombre_libre(os.path.splitext(nombre)[0] + ".mp3")
+        original = os.path.join(self.carpeta, f".convertir-{secrets.token_hex(6)}" + os.path.splitext(nombre)[1])
+        self.conversiones[final] = "convirtiendo"      # reserva el nombre
+        try:
+            await self.recibir_archivo(reader, writer, cab, original)
+        except BaseException:
+            del self.conversiones[final]
+            raise
+        t = asyncio.create_task(self.convertir(original, final))
+        self.tareas.add(t)
+        t.add_done_callback(self.tareas.discard)
+        await self.responder_json(writer, {"nombre": final, "convirtiendo": True})
+
+    async def convertir(self, original, final):
+        temporal = original + ".mp3"
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_LIBRARY")}
+        p = None
+        try:
+            p = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-y", "-i", original, "-map", "0:a:0", "-q:a", "0", temporal,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            _, err = await asyncio.wait_for(p.communicate(), 600)
+            if p.returncode != 0:
+                log.warning("ffmpeg: %s", err.decode("utf-8", "replace").strip()[-500:])
+                raise RuntimeError("la PC no pudo leer ese audio")
+            os.replace(temporal, os.path.join(self.carpeta, final))
+            self.conversiones[final] = "listo"
+            log.info("audio-mix: audio convertido %s", final)
+        except FileNotFoundError:
+            self.conversiones[final] = "falta ffmpeg en la PC"
+        except asyncio.TimeoutError:
+            p.kill()
+            self.conversiones[final] = "la conversión tardó demasiado"
+        except Exception as e:
+            self.conversiones[final] = str(e)
+        finally:
+            for a in (original, temporal):
+                try:
+                    os.unlink(a)
+                except OSError:
+                    pass
+
     async def descartar(self, reader, cab):
         """Lee lo que falte de una subida rechazada: si se corta antes, la app no llega a ver el error."""
         falta = int(cab["content-length"]) if cab.get("content-length", "").isdigit() else 0
@@ -738,6 +803,10 @@ class ServidorHttp:
             await self.responder_json(writer, listar_audios(self.carpeta))
         elif metodo == "GET" and len(partes) == 2 and partes[0] == "audio":
             await self.mandar_archivo(writer, metodo, ruta_segura(self.carpeta, partes[1]), cab)
+        elif metodo == "PUT" and len(partes) == 2 and partes[0] == "audio":
+            await self.recibir_audio(reader, writer, cab, partes[1])
+        elif metodo == "GET" and len(partes) == 2 and partes[0] == "conversion":
+            await self.responder_json(writer, {"estado": self.conversiones.get(partes[1], "no existe")})
         elif metodo == "GET" and partes == ["proyectos"]:
             await self.responder_json(writer, self.listar_proyectos())
         elif len(partes) in (2, 3) and partes[0] == "proyecto":

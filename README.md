@@ -87,6 +87,8 @@ El servidor HTTP también guarda los proyectos de
 | `GET /mix/estado` | `{"wsrun", "host", "nonce"}` (sin firma) |
 | `GET /mix/audios` | Lista de `descargas/` |
 | `GET /mix/audio/<nombre>` | Baja un audio de `descargas/` |
+| `PUT /mix/audio/<nombre>` | Suma un audio a `descargas/` (nunca reemplaza otro). Lo que no es mp3, wav ni flac se pasa a mp3 con `ffmpeg`. Responde `{"nombre", "convirtiendo"}` |
+| `GET /mix/conversion/<nombre>` | `{"estado": "convirtiendo"}`, `"listo"` o el error |
 | `GET /mix/proyectos` | Lista de proyectos |
 | `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
 | `GET` o `PUT /mix/proyecto/<nombre>/<archivo>` | Baja o guarda un archivo (hasta 500 MB) |
