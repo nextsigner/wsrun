@@ -69,7 +69,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.3"
+VERSION = "1.4"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -580,7 +580,7 @@ class WsRun:
 EXT_AUDIO = (".mp3", ".m4a", ".opus", ".ogg", ".wav", ".flac", ".webm")
 
 
-def listar_audios(carpeta, maximo=300):
+def listar_audios(carpeta, maximo=300, extensiones=EXT_AUDIO):
     try:
         nombres = os.listdir(carpeta)
     except OSError:
@@ -588,7 +588,7 @@ def listar_audios(carpeta, maximo=300):
     L = []
     for n in nombres:
         ruta = os.path.join(carpeta, n)
-        if n.lower().endswith(EXT_AUDIO) and os.path.isfile(ruta):
+        if n.lower().endswith(extensiones) and not n.startswith(".") and os.path.isfile(ruta):
             st = os.stat(ruta)
             L.append({"nombre": n, "bytes": st.st_size, "fecha": int(st.st_mtime)})
     L.sort(key=lambda a: a["fecha"], reverse=True)
@@ -602,8 +602,7 @@ def ruta_segura(carpeta, nombre):
     return os.path.join(carpeta, nombre)
 
 
-EXT_AUDIOMIX = (".mp3", ".wav", ".flac")          # lo que sabe leer audio-mix
-EXT_SUBIR = EXT_AUDIOMIX + (".m4a", ".aac", ".ogg", ".oga", ".opus", ".wma", ".mp4", ".webm", ".amr", ".3gp")
+EXT_AUDIOMIX = (".mp3", ".wav")       # los únicos formatos de audio-mix
 MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
 
@@ -617,14 +616,13 @@ class ServidorHttp:
     """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)
     y guarda los proyectos de audio-mix (/mix/...)."""
 
-    def __init__(self, carpeta, wsrun=None, proyectos=None, tunel_puerto=0):
-        self.carpeta = carpeta
+    def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0):
+        self.carpeta = carpeta              # mp3 bajados por wsrungui
+        self.audios = audios                # los de audio-mix
         self.wsrun = wsrun                  # para comprobar las firmas
         self.proyectos = proyectos
         self.tunel_puerto = tunel_puerto
         self.ids = collections.deque(maxlen=5000)   # ids de pedidos ya usados
-        self.conversiones = {}              # nombre del mp3 -> "convirtiendo", "listo" o el error
-        self.tareas = set()
 
     # ---------- túnel ----------
     async def pasar(self, datos, reader, writer):
@@ -722,66 +720,19 @@ class ServidorHttp:
             raise
         return largo
 
-    def nombre_libre(self, nombre):
-        base, ext = os.path.splitext(nombre)
-        n, i = nombre, 2
-        while os.path.exists(os.path.join(self.carpeta, n)) or self.conversiones.get(n) == "convirtiendo":
-            n, i = f"{base} {i}{ext}", i + 1
-        return n
-
     async def recibir_audio(self, reader, writer, cab, nombre):
-        """Suma un audio a descargas/. Si no es mp3, wav ni flac, lo pasa a mp3 con ffmpeg."""
-        if not ruta_segura(self.carpeta, nombre) or len(nombre.encode("utf-8")) > 230 \
-                or not nombre.lower().endswith(EXT_SUBIR):
-            raise ErrorHttp(400, "Ese archivo no se puede subir")
-        if nombre.lower().endswith(EXT_AUDIOMIX):
-            nombre = self.nombre_libre(nombre)
-            await self.recibir_archivo(reader, writer, cab, os.path.join(self.carpeta, nombre))
-            log.info("audio-mix: audio subido %s", nombre)
-            await self.responder_json(writer, {"nombre": nombre, "convirtiendo": False})
-            return
-        os.makedirs(self.carpeta, exist_ok=True)
-        final = self.nombre_libre(os.path.splitext(nombre)[0] + ".mp3")
-        original = os.path.join(self.carpeta, f".convertir-{secrets.token_hex(6)}" + os.path.splitext(nombre)[1])
-        self.conversiones[final] = "convirtiendo"      # reserva el nombre
-        try:
-            await self.recibir_archivo(reader, writer, cab, original)
-        except BaseException:
-            del self.conversiones[final]
-            raise
-        t = asyncio.create_task(self.convertir(original, final))
-        self.tareas.add(t)
-        t.add_done_callback(self.tareas.discard)
-        await self.responder_json(writer, {"nombre": final, "convirtiendo": True})
-
-    async def convertir(self, original, final):
-        temporal = original + ".mp3"
-        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_LIBRARY")}
-        p = None
-        try:
-            p = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-v", "error", "-y", "-i", original, "-map", "0:a:0", "-q:a", "0", temporal,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
-            _, err = await asyncio.wait_for(p.communicate(), 600)
-            if p.returncode != 0:
-                log.warning("ffmpeg: %s", err.decode("utf-8", "replace").strip()[-500:])
-                raise RuntimeError("la PC no pudo leer ese audio")
-            os.replace(temporal, os.path.join(self.carpeta, final))
-            self.conversiones[final] = "listo"
-            log.info("audio-mix: audio convertido %s", final)
-        except FileNotFoundError:
-            self.conversiones[final] = "falta ffmpeg en la PC"
-        except asyncio.TimeoutError:
-            p.kill()
-            self.conversiones[final] = "la conversión tardó demasiado"
-        except Exception as e:
-            self.conversiones[final] = str(e)
-        finally:
-            for a in (original, temporal):
-                try:
-                    os.unlink(a)
-                except OSError:
-                    pass
+        """Suma un mp3 o wav a la carpeta de audio-mix, sin reemplazar otro."""
+        if not ruta_segura(self.audios, nombre) or len(nombre.encode("utf-8")) > 230:
+            raise ErrorHttp(400, "Nombre de archivo no válido")
+        if not nombre.lower().endswith(EXT_AUDIOMIX):
+            raise ErrorHttp(400, "Solo se pueden subir archivos mp3 o wav")
+        base, ext = os.path.splitext(nombre)
+        i = 2
+        while os.path.exists(os.path.join(self.audios, nombre)):
+            nombre, i = f"{base} {i}{ext}", i + 1
+        await self.recibir_archivo(reader, writer, cab, os.path.join(self.audios, nombre))
+        log.info("audio-mix: audio subido %s", nombre)
+        await self.responder_json(writer, {"nombre": nombre})
 
     async def descartar(self, reader, cab):
         """Lee lo que falte de una subida rechazada: si se corta antes, la app no llega a ver el error."""
@@ -800,13 +751,11 @@ class ServidorHttp:
             return
         self.comprobar_firma(cab, metodo, ruta)
         if metodo == "GET" and partes == ["audios"]:
-            await self.responder_json(writer, listar_audios(self.carpeta))
+            await self.responder_json(writer, listar_audios(self.audios, extensiones=EXT_AUDIOMIX))
         elif metodo == "GET" and len(partes) == 2 and partes[0] == "audio":
-            await self.mandar_archivo(writer, metodo, ruta_segura(self.carpeta, partes[1]), cab)
+            await self.mandar_archivo(writer, metodo, ruta_segura(self.audios, partes[1]), cab)
         elif metodo == "PUT" and len(partes) == 2 and partes[0] == "audio":
             await self.recibir_audio(reader, writer, cab, partes[1])
-        elif metodo == "GET" and len(partes) == 2 and partes[0] == "conversion":
-            await self.responder_json(writer, {"estado": self.conversiones.get(partes[1], "no existe")})
         elif metodo == "GET" and partes == ["proyectos"]:
             await self.responder_json(writer, self.listar_proyectos())
         elif len(partes) in (2, 3) and partes[0] == "proyecto":
@@ -973,10 +922,11 @@ async def principal(args):
     if args.revisar_cada > 0:
         asyncio.create_task(vigilar_repo(args.revisar_cada))
     os.makedirs(args.descargas, exist_ok=True)
+    os.makedirs(args.audio_mix, exist_ok=True)
     if args.http_puerto > 0:
         try:
             srv = await asyncio.start_server(
-                ServidorHttp(args.descargas, w, args.proyectos, args.tunel_puerto).atender, "0.0.0.0", args.http_puerto)
+                ServidorHttp(args.descargas, w, args.audio_mix, args.proyectos, args.tunel_puerto).atender, "0.0.0.0", args.http_puerto)
             log.info("Audios en http://<IP de la PC>:%d/  (carpeta %s)", args.http_puerto, args.descargas)
             asyncio.create_task(srv.serve_forever())
         except OSError as e:
@@ -997,6 +947,8 @@ def main():
                    help="dónde se guardan los mp3 (por defecto la carpeta descargas de wsrun)")
     p.add_argument("--http-puerto", type=int, default=8766, metavar="PUERTO",
                    help="puerto del servidor HTTP de audios (0 = apagado; por defecto 8766)")
+    p.add_argument("--audio-mix", default=os.path.join(DIR, "audio-mix"), metavar="CARPETA",
+                   help="dónde se guardan los audios de audio-mix (por defecto la carpeta audio-mix de wsrun)")
     p.add_argument("--proyectos", default=os.path.join(DIR, "proyectos"), metavar="CARPETA",
                    help="dónde se guardan los proyectos de audio-mix (por defecto la carpeta proyectos de wsrun)")
     p.add_argument("--tunel-puerto", type=int, default=8770, metavar="PUERTO",

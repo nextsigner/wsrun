@@ -70,6 +70,7 @@ Opciones de `wsrun.py`:
 | `--max-salida 1048576` | Máximo de salida por comando, en bytes |
 | `--descargas CARPETA` | Dónde se guardan los mp3 (por defecto `descargas/` dentro de wsrun) |
 | `--http-puerto 8766` | Puerto del servidor HTTP de audios (0 = apagado) |
+| `--audio-mix CARPETA` | Dónde se guardan los audios de audio-mix, mp3 y wav (por defecto `audio-mix/` dentro de wsrun) |
 | `--proyectos CARPETA` | Dónde se guardan los proyectos de audio-mix (por defecto `proyectos/` dentro de wsrun) |
 | `--tunel-puerto 8770` | jsonwss al que se pasa lo que llega por ngrok y no es de audio-mix (0 = nada) |
 | `--ytdlp yt-dlp` | Programa yt-dlp (ruta completa si no está en el PATH) |
@@ -85,13 +86,15 @@ El servidor HTTP también guarda los proyectos de
 | Pedido | Qué hace |
 |---|---|
 | `GET /mix/estado` | `{"wsrun", "host", "nonce"}` (sin firma) |
-| `GET /mix/audios` | Lista de `descargas/` |
-| `GET /mix/audio/<nombre>` | Baja un audio de `descargas/` |
-| `PUT /mix/audio/<nombre>` | Suma un audio a `descargas/` (nunca reemplaza otro). Lo que no es mp3, wav ni flac se pasa a mp3 con `ffmpeg`. Responde `{"nombre", "convirtiendo"}` |
-| `GET /mix/conversion/<nombre>` | `{"estado": "convirtiendo"}`, `"listo"` o el error |
+| `GET /mix/audios` | Lista de los audios de audio-mix (carpeta `audio-mix/`) |
+| `GET /mix/audio/<nombre>` | Baja uno |
+| `PUT /mix/audio/<nombre>` | Suma un mp3 o wav (nunca reemplaza otro). Responde `{"nombre"}` |
 | `GET /mix/proyectos` | Lista de proyectos |
 | `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
 | `GET` o `PUT /mix/proyecto/<nombre>/<archivo>` | Baja o guarda un archivo (hasta 500 MB) |
+
+Los audios de audio-mix van en su propia carpeta, separados de los mp3 que baja wsrungui en
+`descargas/`. Para usar uno de esos en audio-mix, copiarlo: `cp descargas/tema.mp3 audio-mix/`
 
 Todos, salvo `estado`, llevan las cabeceras `X-Id` (uno distinto por pedido) y
 `X-Firma` = `md5(clave|nonce|id|mix|METODO|ruta)`, con la ruta sin codificar.
