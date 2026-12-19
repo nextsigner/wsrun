@@ -72,6 +72,7 @@ Opciones de `wsrun.py`:
 | `--http-puerto 8766` | Puerto del servidor HTTP de audios (0 = apagado) |
 | `--audio-mix CARPETA` | Dónde se guardan los audios de audio-mix, mp3 y wav (por defecto `audio-mix/` dentro de wsrun) |
 | `--proyectos CARPETA` | Dónde se guardan los proyectos de audio-mix (por defecto `proyectos/` dentro de wsrun) |
+| `--camaras CARPETA` | Dónde se guardan los videos de ipcam (por defecto `camaras/` dentro de wsrun) |
 | `--tunel-puerto 8770` | jsonwss al que se pasa lo que llega por ngrok y no es de audio-mix (0 = nada) |
 | `--ytdlp yt-dlp` | Programa yt-dlp (ruta completa si no está en el PATH) |
 | `--ytdlp-libs /home/ns/openssl/lib` | Bibliotecas para yt-dlp, como el alias `dlp` |
@@ -99,10 +100,24 @@ Los audios de audio-mix van en su propia carpeta, separados de los mp3 que baja 
 Todos, salvo `estado`, llevan las cabeceras `X-Id` (uno distinto por pedido) y
 `X-Firma` = `md5(clave|nonce|id|mix|METODO|ruta)`, con la ruta sin codificar.
 
+## Videos de ipcam
+
+[ipcam](https://github.com/nextsigner/ipcam) manda acá los videos que graba en el celular y después los borra de ahí. Quedan
+en `camaras/`, y wsrun no los borra: conviene revisar de vez en cuando cuánto ocupan (`du -sh camaras`).
+
+| Pedido | Qué hace |
+|---|---|
+| `GET /cam/videos` | Lista, los más nuevos primero |
+| `PUT /cam/video/<nombre>.mp4` | Guarda uno. Responde `{"nombre", "bytes"}` cuando está completo |
+| `GET /cam/video/<nombre>.mp4` | Lo baja |
+| `DELETE /cam/video/<nombre>.mp4` | Lo borra |
+
+Todos con la misma firma que los de audio-mix: `md5(clave|nonce|id|mix|METODO|ruta)`. El `nonce` sale de `GET /mix/estado`.
+
 ### Desde internet (ngrok)
 
 El túnel tiene que apuntar al puerto de wsrun: `ngrok http 8766`, en lugar de 8770. Por el túnel,
-wsrun atiende solo `/mix/`, siempre con firma, y **pasa todo lo demás a jsonwss en el puerto 8770**
+wsrun atiende solo `/mix/` y `/cam/`, siempre con firma, y **pasa todo lo demás a jsonwss en el puerto 8770**
 (los juegos siguen funcionando con la misma dirección). La lista de audios de `descargas/` y los
 comandos no quedan a la vista desde internet.
 

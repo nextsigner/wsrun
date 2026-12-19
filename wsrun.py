@@ -42,7 +42,8 @@ para que wsrungui la reproduzca.
     {"wsrun": "error", "id", "detalle"}
 
 Proyectos de audio-mix: por el mismo servidor HTTP, en /mix/ (ver README.md).
-Los pedidos que llegan por un túnel (ngrok) y no son de /mix/ se pasan a jsonwss.
+Videos de ipcam: igual, en /cam/.
+Los pedidos que llegan por un túnel (ngrok) y no son de /mix/ ni de /cam/ se pasan a jsonwss.
 """
 
 import argparse
@@ -69,7 +70,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.4"
+VERSION = "1.5"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -603,6 +604,7 @@ def ruta_segura(carpeta, nombre):
 
 
 EXT_AUDIOMIX = (".mp3", ".wav")       # los únicos formatos de audio-mix
+EXT_CAMARAS = (".mp4",)               # los de ipcam
 MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
 
@@ -614,13 +616,14 @@ class ErrorHttp(Exception):
 
 class ServidorHttp:
     """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)
-    y guarda los proyectos de audio-mix (/mix/...)."""
+    y guarda los proyectos de audio-mix (/mix/...) y los videos de ipcam (/cam/...)."""
 
-    def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0):
+    def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0, camaras=None):
         self.carpeta = carpeta              # mp3 bajados por wsrungui
         self.audios = audios                # los de audio-mix
         self.wsrun = wsrun                  # para comprobar las firmas
         self.proyectos = proyectos
+        self.camaras = camaras              # videos de ipcam
         self.tunel_puerto = tunel_puerto
         self.ids = collections.deque(maxlen=5000)   # ids de pedidos ya usados
 
@@ -784,6 +787,35 @@ class ServidorHttp:
         else:
             raise ErrorHttp(404, "No existe")
 
+    async def atender_cam(self, metodo, ruta, cab, reader, writer):
+        """Videos grabados por ipcam. El celular borra el suyo recién cuando acá quedó completo."""
+        partes = ruta.strip("/").split("/")[1:]
+        self.comprobar_firma(cab, metodo, ruta)
+        if metodo == "GET" and partes == ["videos"]:
+            await self.responder_json(writer, listar_audios(self.camaras, 5000, EXT_CAMARAS))
+            return
+        if len(partes) != 2 or partes[0] != "video":
+            raise ErrorHttp(404, "No existe")
+        nombre = partes[1]
+        archivo = ruta_segura(self.camaras, nombre)
+        if not archivo or len(nombre.encode("utf-8")) > 230 or not nombre.lower().endswith(EXT_CAMARAS):
+            raise ErrorHttp(400, "Nombre de archivo no válido")
+        if metodo == "PUT":
+            if cab.get("content-length") == "0":
+                raise ErrorHttp(400, "El video está vacío")
+            n = await self.recibir_archivo(reader, writer, cab, archivo)
+            log.info("ipcam: guardado %s (%d bytes)", nombre, n)
+            await self.responder_json(writer, {"nombre": nombre, "bytes": n})
+        elif metodo == "GET":
+            await self.mandar_archivo(writer, metodo, archivo, cab)
+        elif metodo == "DELETE":
+            if os.path.isfile(archivo):
+                os.unlink(archivo)
+                log.info("ipcam: borrado %s", nombre)
+            await self.responder_json(writer, {"ok": True})
+        else:
+            raise ErrorHttp(405, "Pedido no válido")
+
     async def responder(self, writer, codigo, texto, cabeceras, cuerpo=b""):
         lineas = [f"HTTP/1.1 {codigo} {texto}"] + [f"{k}: {v}" for k, v in cabeceras.items()]
         lineas += ["Access-Control-Allow-Origin: *", "Connection: close", "", ""]
@@ -830,14 +862,15 @@ class ServidorHttp:
                     k, v = l.split(":", 1)
                     cab[k.strip().lower()] = v.strip()
             ruta = unquote(partes[1].split("?", 1)[0]) if len(partes) > 1 else ""
-            if self.wsrun and ruta.startswith("/mix/"):
+            if self.wsrun and ruta.startswith(("/mix/", "/cam/")):
                 try:
-                    await self.atender_mix(metodo, ruta, cab, reader, writer)
+                    atender = self.atender_mix if ruta.startswith("/mix/") else self.atender_cam
+                    await atender(metodo, ruta, cab, reader, writer)
                 except ErrorHttp as e:
                     await self.responder_json(writer, e.cuerpo, e.codigo)
                     await self.descartar(reader, cab)
                 return
-            # Por internet solo se llega a /mix/, que pide firma. Lo demás es de los juegos.
+            # Por internet solo se llega a /mix/ y /cam/, que piden firma. Lo demás es de los juegos.
             if "x-forwarded-for" in cab:
                 if self.tunel_puerto > 0:
                     await self.pasar(datos, reader, writer)
@@ -923,10 +956,11 @@ async def principal(args):
         asyncio.create_task(vigilar_repo(args.revisar_cada))
     os.makedirs(args.descargas, exist_ok=True)
     os.makedirs(args.audio_mix, exist_ok=True)
+    os.makedirs(args.camaras, exist_ok=True)
     if args.http_puerto > 0:
         try:
             srv = await asyncio.start_server(
-                ServidorHttp(args.descargas, w, args.audio_mix, args.proyectos, args.tunel_puerto).atender, "0.0.0.0", args.http_puerto)
+                ServidorHttp(args.descargas, w, args.audio_mix, args.proyectos, args.tunel_puerto, args.camaras).atender, "0.0.0.0", args.http_puerto)
             log.info("Audios en http://<IP de la PC>:%d/  (carpeta %s)", args.http_puerto, args.descargas)
             asyncio.create_task(srv.serve_forever())
         except OSError as e:
@@ -951,6 +985,8 @@ def main():
                    help="dónde se guardan los audios de audio-mix (por defecto la carpeta audio-mix de wsrun)")
     p.add_argument("--proyectos", default=os.path.join(DIR, "proyectos"), metavar="CARPETA",
                    help="dónde se guardan los proyectos de audio-mix (por defecto la carpeta proyectos de wsrun)")
+    p.add_argument("--camaras", default=os.path.join(DIR, "camaras"), metavar="CARPETA",
+                   help="dónde se guardan los videos de ipcam (por defecto la carpeta camaras de wsrun)")
     p.add_argument("--tunel-puerto", type=int, default=8770, metavar="PUERTO",
                    help="jsonwss al que se pasa lo que llega por un túnel y no es de audio-mix (0 = nada; por defecto 8770)")
     p.add_argument("--ytdlp", default="yt-dlp", help="programa yt-dlp (por defecto yt-dlp)")
