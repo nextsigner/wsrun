@@ -70,7 +70,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.5"
+VERSION = "1.6"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -621,6 +621,12 @@ class ServidorHttp:
     def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0, camaras=None):
         self.carpeta = carpeta              # mp3 bajados por wsrungui
         self.audios = audios                # los de audio-mix
+        self.pistas = os.path.join(audios, "pistas") if audios else None   # las que se eligen con las flechas
+        if self.pistas:
+            try:
+                os.makedirs(self.pistas, exist_ok=True)
+            except OSError as e:
+                log.warning("No se pudo crear %s: %s", self.pistas, e)
         self.wsrun = wsrun                  # para comprobar las firmas
         self.proyectos = proyectos
         self.camaras = camaras              # videos de ipcam
@@ -757,6 +763,10 @@ class ServidorHttp:
             await self.responder_json(writer, listar_audios(self.audios, extensiones=EXT_AUDIOMIX))
         elif metodo == "GET" and len(partes) == 2 and partes[0] == "audio":
             await self.mandar_archivo(writer, metodo, ruta_segura(self.audios, partes[1]), cab)
+        elif metodo == "GET" and partes == ["pistas"]:
+            await self.responder_json(writer, listar_audios(self.pistas, extensiones=EXT_AUDIOMIX))
+        elif metodo == "GET" and len(partes) == 2 and partes[0] == "pista":
+            await self.mandar_archivo(writer, metodo, ruta_segura(self.pistas, partes[1]), cab)
         elif metodo == "PUT" and len(partes) == 2 and partes[0] == "audio":
             await self.recibir_audio(reader, writer, cab, partes[1])
         elif metodo == "GET" and partes == ["proyectos"]:

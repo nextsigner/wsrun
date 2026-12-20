@@ -89,6 +89,8 @@ El servidor HTTP también guarda los proyectos de
 | `GET /mix/estado` | `{"wsrun", "host", "nonce"}` (sin firma) |
 | `GET /mix/audios` | Lista de los audios de audio-mix (carpeta `audio-mix/`) |
 | `GET /mix/audio/<nombre>` | Baja uno |
+| `GET /mix/pistas` | Lista de las pistas (carpeta `audio-mix/pistas/`), las que audio-mix cambia con las flechas del teclado |
+| `GET /mix/pista/<nombre>` | Baja una |
 | `PUT /mix/audio/<nombre>` | Suma un mp3 o wav (nunca reemplaza otro). Responde `{"nombre"}` |
 | `GET /mix/proyectos` | Lista de proyectos |
 | `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
