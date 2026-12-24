@@ -43,7 +43,8 @@ para que wsrungui la reproduzca.
 
 Proyectos de audio-mix: por el mismo servidor HTTP, en /mix/ (ver README.md).
 Videos de ipcam: igual, en /cam/.
-Los pedidos que llegan por un túnel (ngrok) y no son de /mix/ ni de /cam/ se pasan a jsonwss.
+Audios que se mandan los jugadores de Juegos: en /juegos/, sin clave y con límites.
+Los pedidos que llegan por un túnel (ngrok) y no son de /mix/, /cam/ ni /juegos/ se pasan a jsonwss.
 """
 
 import argparse
@@ -70,7 +71,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.6"
+VERSION = "1.7"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -607,6 +608,12 @@ EXT_AUDIOMIX = (".mp3", ".wav")       # los únicos formatos de audio-mix
 EXT_CAMARAS = (".mp4",)               # los de ipcam
 MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
+# Audios de Juegos. No llevan firma: la clave de wsrun maneja la PC y Juegos es público. Por eso los límites.
+JUEGOS_SEGUNDOS = 30
+JUEGOS_MAX_AUDIO = 3 * 1024 * 1024    # 30 segundos en WAV son 2,6 MB; en mp3, 0,7 MB
+JUEGOS_MAX_MINUTO = 20                # audios por minuto, entre todos
+JUEGOS_AUDIO = re.compile(r"\d{8}-\d{6}_[a-z]{1,20}_[0-9a-f]{12}\.(mp3|wav)")
+
 
 class ErrorHttp(Exception):
     def __init__(self, codigo, detalle, **extra):
@@ -616,9 +623,11 @@ class ErrorHttp(Exception):
 
 class ServidorHttp:
     """Sirve los audios de la carpeta de descargas (GET/HEAD con Range, para poder adelantar)
-    y guarda los proyectos de audio-mix (/mix/...) y los videos de ipcam (/cam/...)."""
+    y guarda los proyectos de audio-mix (/mix/...) y los videos de ipcam (/cam/...).
+    También los audios que se mandan los jugadores de Juegos (/juegos/...)."""
 
-    def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0, camaras=None):
+    def __init__(self, carpeta, wsrun=None, audios=None, proyectos=None, tunel_puerto=0, camaras=None,
+                 juegos=None, juegos_max=0):
         self.carpeta = carpeta              # mp3 bajados por wsrungui
         self.audios = audios                # los de audio-mix
         self.pistas = os.path.join(audios, "pistas") if audios else None   # las que se eligen con las flechas
@@ -630,6 +639,9 @@ class ServidorHttp:
         self.wsrun = wsrun                  # para comprobar las firmas
         self.proyectos = proyectos
         self.camaras = camaras              # videos de ipcam
+        self.juegos = juegos                # audios de los jugadores de Juegos
+        self.juegos_max = juegos_max        # bytes, toda la carpeta
+        self.juegos_horas = collections.deque(maxlen=JUEGOS_MAX_MINUTO)
         self.tunel_puerto = tunel_puerto
         self.ids = collections.deque(maxlen=5000)   # ids de pedidos ya usados
 
@@ -826,6 +838,53 @@ class ServidorHttp:
         else:
             raise ErrorHttp(405, "Pedido no válido")
 
+    async def atender_juegos(self, metodo, ruta, cab, reader, writer):
+        """Audios cortos entre los jugadores. El nombre lo elige wsrun y no se puede adivinar:
+        solo lo sabe quien lo recibe por la mesa. No hay forma de pedir la lista ni de borrar."""
+        partes = ruta.strip("/").split("/")[1:]
+        if metodo == "GET" and partes == ["estado"]:
+            await self.responder_json(writer, {"wsrun": VERSION, "audios": True, "segundos": JUEGOS_SEGUNDOS})
+            return
+        if len(partes) != 2 or partes[0] != "audio":
+            raise ErrorHttp(404, "No existe")
+        if metodo in ("GET", "HEAD"):
+            valido = JUEGOS_AUDIO.fullmatch(partes[1])
+            await self.mandar_archivo(writer, metodo, os.path.join(self.juegos, partes[1]) if valido else None, cab)
+            return
+        if metodo != "PUT":
+            raise ErrorHttp(405, "Pedido no válido")
+        m = re.fullmatch(r"([a-z]{1,20})\.(mp3|wav)", partes[1])
+        if not m:
+            raise ErrorHttp(400, "Nombre de archivo no válido")
+        largo = cab.get("content-length", "")
+        if not re.fullmatch(r"\d{1,12}", largo) or int(largo) < 100:
+            raise ErrorHttp(400, "El audio está vacío")
+        if int(largo) > JUEGOS_MAX_AUDIO:
+            raise ErrorHttp(413, f"El audio es muy largo: el máximo son {JUEGOS_SEGUNDOS} segundos")
+        ahora = time.monotonic()
+        if len(self.juegos_horas) == JUEGOS_MAX_MINUTO and ahora - self.juegos_horas[0] < 60:
+            raise ErrorHttp(429, "Se mandaron muchos audios juntos. Probá en un minuto")
+        self.juegos_horas.append(ahora)
+        try:
+            ocupado = sum(a.stat().st_size for a in os.scandir(self.juegos) if a.is_file())
+        except FileNotFoundError:
+            ocupado = 0
+        if ocupado + int(largo) > self.juegos_max:
+            log.warning("Juegos: la carpeta %s está llena, no se aceptan más audios", self.juegos)
+            raise ErrorHttp(507, "La carpeta de audios de la PC está llena")
+        nombre = f"{time.strftime('%Y%m%d-%H%M%S')}_{m.group(1)}_{secrets.token_hex(6)}.{m.group(2)}"
+        archivo = os.path.join(self.juegos, nombre)
+        n = await self.recibir_archivo(reader, writer, cab, archivo)
+        with open(archivo, "rb") as f:
+            c = f.read(12)
+        es = c[:4] == b"RIFF" and c[8:] == b"WAVE" if m.group(2) == "wav" \
+            else c[:3] == b"ID3" or (c[0] == 0xFF and c[1] & 0xE0 == 0xE0)
+        if not es:
+            os.unlink(archivo)
+            raise ErrorHttp(400, "El archivo no es un audio")
+        log.info("Juegos: audio %s (%d bytes)", nombre, n)
+        await self.responder_json(writer, {"nombre": nombre, "bytes": n})
+
     async def responder(self, writer, codigo, texto, cabeceras, cuerpo=b""):
         lineas = [f"HTTP/1.1 {codigo} {texto}"] + [f"{k}: {v}" for k, v in cabeceras.items()]
         lineas += ["Access-Control-Allow-Origin: *", "Connection: close", "", ""]
@@ -872,15 +931,17 @@ class ServidorHttp:
                     k, v = l.split(":", 1)
                     cab[k.strip().lower()] = v.strip()
             ruta = unquote(partes[1].split("?", 1)[0]) if len(partes) > 1 else ""
-            if self.wsrun and ruta.startswith(("/mix/", "/cam/")):
+            if self.wsrun and ruta.startswith(("/mix/", "/cam/", "/juegos/")):
                 try:
-                    atender = self.atender_mix if ruta.startswith("/mix/") else self.atender_cam
+                    atender = {"mix": self.atender_mix, "cam": self.atender_cam,
+                               "juegos": self.atender_juegos}[ruta.split("/")[1]]
                     await atender(metodo, ruta, cab, reader, writer)
                 except ErrorHttp as e:
                     await self.responder_json(writer, e.cuerpo, e.codigo)
                     await self.descartar(reader, cab)
                 return
-            # Por internet solo se llega a /mix/ y /cam/, que piden firma. Lo demás es de los juegos.
+            # Por internet solo se llega a /mix/ y /cam/, que piden firma, y a los audios de /juegos/.
+            # Lo demás es de jsonwss.
             if "x-forwarded-for" in cab:
                 if self.tunel_puerto > 0:
                     await self.pasar(datos, reader, writer)
@@ -967,10 +1028,12 @@ async def principal(args):
     os.makedirs(args.descargas, exist_ok=True)
     os.makedirs(args.audio_mix, exist_ok=True)
     os.makedirs(args.camaras, exist_ok=True)
+    os.makedirs(args.juegos, exist_ok=True)
     if args.http_puerto > 0:
         try:
             srv = await asyncio.start_server(
-                ServidorHttp(args.descargas, w, args.audio_mix, args.proyectos, args.tunel_puerto, args.camaras).atender, "0.0.0.0", args.http_puerto)
+                ServidorHttp(args.descargas, w, args.audio_mix, args.proyectos, args.tunel_puerto, args.camaras,
+                             args.juegos, args.juegos_max_mb * 1024 * 1024).atender, "0.0.0.0", args.http_puerto)
             log.info("Audios en http://<IP de la PC>:%d/  (carpeta %s)", args.http_puerto, args.descargas)
             asyncio.create_task(srv.serve_forever())
         except OSError as e:
@@ -997,6 +1060,10 @@ def main():
                    help="dónde se guardan los proyectos de audio-mix (por defecto la carpeta proyectos de wsrun)")
     p.add_argument("--camaras", default=os.path.join(DIR, "camaras"), metavar="CARPETA",
                    help="dónde se guardan los videos de ipcam (por defecto la carpeta camaras de wsrun)")
+    p.add_argument("--juegos", default=os.path.join(DIR, "juegos", "audios"), metavar="CARPETA",
+                   help="dónde se guardan los audios de Juegos (por defecto juegos/audios dentro de wsrun)")
+    p.add_argument("--juegos-max-mb", type=int, default=1000, metavar="MB",
+                   help="cuánto puede ocupar esa carpeta (por defecto 1000 MB; llena, no acepta más)")
     p.add_argument("--tunel-puerto", type=int, default=8770, metavar="PUERTO",
                    help="jsonwss al que se pasa lo que llega por un túnel y no es de audio-mix (0 = nada; por defecto 8770)")
     p.add_argument("--ytdlp", default="yt-dlp", help="programa yt-dlp (por defecto yt-dlp)")

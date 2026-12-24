@@ -73,6 +73,8 @@ Opciones de `wsrun.py`:
 | `--audio-mix CARPETA` | Dónde se guardan los audios de audio-mix, mp3 y wav (por defecto `audio-mix/` dentro de wsrun) |
 | `--proyectos CARPETA` | Dónde se guardan los proyectos de audio-mix (por defecto `proyectos/` dentro de wsrun) |
 | `--camaras CARPETA` | Dónde se guardan los videos de ipcam (por defecto `camaras/` dentro de wsrun) |
+| `--juegos CARPETA` | Dónde se guardan los audios de Juegos (por defecto `juegos/audios/` dentro de wsrun) |
+| `--juegos-max-mb 1000` | Cuánto puede ocupar esa carpeta. Llena, no acepta más audios |
 | `--tunel-puerto 8770` | jsonwss al que se pasa lo que llega por ngrok y no es de audio-mix (0 = nada) |
 | `--ytdlp yt-dlp` | Programa yt-dlp (ruta completa si no está en el PATH) |
 | `--ytdlp-libs /home/ns/openssl/lib` | Bibliotecas para yt-dlp, como el alias `dlp` |
@@ -116,10 +118,25 @@ en `camaras/`, y wsrun no los borra: conviene revisar de vez en cuando cuánto o
 
 Todos con la misma firma que los de audio-mix: `md5(clave|nonce|id|mix|METODO|ruta)`. El `nonce` sale de `GET /mix/estado`.
 
+## Audios de Juegos
+
+En [Juegos](https://github.com/nextsigner/juegos) los jugadores de una mesa se mandan audios de hasta 30 segundos. Se
+guardan en `juegos/audios/` y wsrun no los borra. Un audio en mp3 ocupa hasta 0,7 MB.
+
+| Pedido | Qué hace |
+|---|---|
+| `GET /juegos/estado` | `{"wsrun", "audios": true, "segundos": 30}` |
+| `PUT /juegos/audio/<juego>.mp3` (o `.wav`) | Guarda uno. Responde `{"nombre", "bytes"}` |
+| `GET /juegos/audio/<nombre>` | Lo baja |
+
+**No llevan firma**, porque Juegos es público y la clave de wsrun maneja la PC. En su lugar: solo mp3 o wav, hasta 3 MB
+cada uno y 20 por minuto; la carpeta tiene un tope; el nombre lo elige wsrun y no se puede adivinar; y no hay forma de
+pedir la lista, reemplazar ni borrar. Quien conozca la dirección de ngrok puede subir audios hasta ese tope.
+
 ### Desde internet (ngrok)
 
 El túnel tiene que apuntar al puerto de wsrun: `ngrok http 8766`, en lugar de 8770. Por el túnel,
-wsrun atiende solo `/mix/` y `/cam/`, siempre con firma, y **pasa todo lo demás a jsonwss en el puerto 8770**
+wsrun atiende solo `/mix/` y `/cam/`, siempre con firma, y `/juegos/` (los audios), y **pasa todo lo demás a jsonwss en el puerto 8770**
 (los juegos siguen funcionando con la misma dirección). La lista de audios de `descargas/` y los
 comandos no quedan a la vista desde internet.
 
