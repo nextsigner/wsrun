@@ -71,7 +71,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.7"
+VERSION = "1.8"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -604,7 +604,7 @@ def ruta_segura(carpeta, nombre):
     return os.path.join(carpeta, nombre)
 
 
-EXT_AUDIOMIX = (".mp3", ".wav")       # los únicos formatos de audio-mix
+EXT_AUDIOMIX = (".mp3", ".wav", ".ogg")   # los únicos formatos de audio-mix
 EXT_CAMARAS = (".mp4",)               # los de ipcam
 MAX_ARCHIVO = 500 * 1024 * 1024       # por archivo de un proyecto de audio-mix
 
@@ -742,11 +742,11 @@ class ServidorHttp:
         return largo
 
     async def recibir_audio(self, reader, writer, cab, nombre):
-        """Suma un mp3 o wav a la carpeta de audio-mix, sin reemplazar otro."""
+        """Suma un mp3, wav u ogg a la carpeta de audio-mix, sin reemplazar otro."""
         if not ruta_segura(self.audios, nombre) or len(nombre.encode("utf-8")) > 230:
             raise ErrorHttp(400, "Nombre de archivo no válido")
         if not nombre.lower().endswith(EXT_AUDIOMIX):
-            raise ErrorHttp(400, "Solo se pueden subir archivos mp3 o wav")
+            raise ErrorHttp(400, "Solo se pueden subir archivos mp3, wav u ogg")
         base, ext = os.path.splitext(nombre)
         i = 2
         while os.path.exists(os.path.join(self.audios, nombre)):

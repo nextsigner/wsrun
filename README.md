@@ -70,7 +70,7 @@ Opciones de `wsrun.py`:
 | `--max-salida 1048576` | Máximo de salida por comando, en bytes |
 | `--descargas CARPETA` | Dónde se guardan los mp3 (por defecto `descargas/` dentro de wsrun) |
 | `--http-puerto 8766` | Puerto del servidor HTTP de audios (0 = apagado) |
-| `--audio-mix CARPETA` | Dónde se guardan los audios de audio-mix, mp3 y wav (por defecto `audio-mix/` dentro de wsrun) |
+| `--audio-mix CARPETA` | Dónde se guardan los audios de audio-mix, mp3, wav y ogg (por defecto `audio-mix/` dentro de wsrun) |
 | `--proyectos CARPETA` | Dónde se guardan los proyectos de audio-mix (por defecto `proyectos/` dentro de wsrun) |
 | `--camaras CARPETA` | Dónde se guardan los videos de ipcam (por defecto `camaras/` dentro de wsrun) |
 | `--juegos CARPETA` | Dónde se guardan los audios de Juegos (por defecto `juegos/audios/` dentro de wsrun) |
@@ -93,7 +93,7 @@ El servidor HTTP también guarda los proyectos de
 | `GET /mix/audio/<nombre>` | Baja uno |
 | `GET /mix/pistas` | Lista de las pistas (carpeta `audio-mix/pistas/`), las que audio-mix cambia con las flechas del teclado |
 | `GET /mix/pista/<nombre>` | Baja una |
-| `PUT /mix/audio/<nombre>` | Suma un mp3 o wav (nunca reemplaza otro). Responde `{"nombre"}` |
+| `PUT /mix/audio/<nombre>` | Suma un mp3, wav u ogg (nunca reemplaza otro). Responde `{"nombre"}` |
 | `GET /mix/proyectos` | Lista de proyectos |
 | `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
 | `GET` o `PUT /mix/proyecto/<nombre>/<archivo>` | Baja o guarda un archivo (hasta 500 MB) |
