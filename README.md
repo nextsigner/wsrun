@@ -94,6 +94,7 @@ El servidor HTTP también guarda los proyectos de
 | `GET /mix/pistas` | Lista de las pistas (carpeta `audio-mix/pistas/`), las que audio-mix cambia con las flechas del teclado |
 | `GET /mix/pista/<nombre>` | Baja una |
 | `PUT /mix/audio/<nombre>` | Suma un mp3, wav u ogg (nunca reemplaza otro). Responde `{"nombre"}` |
+| `PUT /mix/descarga/<nombre>` | Suma un mp3, wav u ogg a `descargas/`, los audios que muestra wsrungui (nunca reemplaza otro). Responde `{"nombre"}`. Desde wsrun 1.9 |
 | `GET /mix/proyectos` | Lista de proyectos |
 | `GET /mix/proyecto/<nombre>` | Archivos de un proyecto, con su tamaño |
 | `GET` o `PUT /mix/proyecto/<nombre>/<archivo>` | Baja o guarda un archivo (hasta 500 MB) |

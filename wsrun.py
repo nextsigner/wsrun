@@ -71,7 +71,7 @@ import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 
-VERSION = "1.8"
+VERSION = "1.9"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MENSAJE = 1024 * 1024           # lo mismo que acepta jsonwss
 TROZO = 16 * 1024                   # máximo de texto por mensaje "salida"
@@ -741,17 +741,17 @@ class ServidorHttp:
             raise
         return largo
 
-    async def recibir_audio(self, reader, writer, cab, nombre):
-        """Suma un mp3, wav u ogg a la carpeta de audio-mix, sin reemplazar otro."""
-        if not ruta_segura(self.audios, nombre) or len(nombre.encode("utf-8")) > 230:
+    async def recibir_audio(self, reader, writer, cab, nombre, carpeta):
+        """Suma un mp3, wav u ogg a la carpeta, sin reemplazar otro."""
+        if not ruta_segura(carpeta, nombre) or len(nombre.encode("utf-8")) > 230:
             raise ErrorHttp(400, "Nombre de archivo no válido")
         if not nombre.lower().endswith(EXT_AUDIOMIX):
             raise ErrorHttp(400, "Solo se pueden subir archivos mp3, wav u ogg")
         base, ext = os.path.splitext(nombre)
         i = 2
-        while os.path.exists(os.path.join(self.audios, nombre)):
+        while os.path.exists(os.path.join(carpeta, nombre)):
             nombre, i = f"{base} {i}{ext}", i + 1
-        await self.recibir_archivo(reader, writer, cab, os.path.join(self.audios, nombre))
+        await self.recibir_archivo(reader, writer, cab, os.path.join(carpeta, nombre))
         log.info("audio-mix: audio subido %s", nombre)
         await self.responder_json(writer, {"nombre": nombre})
 
@@ -780,7 +780,10 @@ class ServidorHttp:
         elif metodo == "GET" and len(partes) == 2 and partes[0] == "pista":
             await self.mandar_archivo(writer, metodo, ruta_segura(self.pistas, partes[1]), cab)
         elif metodo == "PUT" and len(partes) == 2 and partes[0] == "audio":
-            await self.recibir_audio(reader, writer, cab, partes[1])
+            await self.recibir_audio(reader, writer, cab, partes[1], self.audios)
+        elif metodo == "PUT" and len(partes) == 2 and partes[0] == "descarga":   # los que muestra wsrungui
+            await self.recibir_audio(reader, writer, cab, partes[1], self.carpeta)
+            await self.wsrun.mandar_lista()
         elif metodo == "GET" and partes == ["proyectos"]:
             await self.responder_json(writer, self.listar_proyectos())
         elif len(partes) in (2, 3) and partes[0] == "proyecto":
